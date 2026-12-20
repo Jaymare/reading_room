@@ -346,6 +346,7 @@ function accountFooter() {
     <div class="double-rule" aria-hidden="true"></div>
     <p class="footnote">Signed in as <strong>${esc(state.me.name)}</strong></p>
     <div class="account-links">
+      <a href="#account">Account</a><span aria-hidden="true">·</span>
       ${state.me.isAdmin ? `<a href="#people">People</a><span aria-hidden="true">·</span>` : ''}
       <button type="button" class="link-btn" data-action="signout">Sign out</button>
     </div>
@@ -450,6 +451,87 @@ async function join(form) {
   }
 }
 
+function viewAccount() {
+  const a = state.account ?? {};
+  return `${masthead('Your account')}
+    <p class="footnote">Signed in as <strong>${esc(state.me?.name ?? '')}</strong></p>
+
+    <div class="section"><h2>Change password</h2>
+      <form class="signin" data-form="password">
+        <label for="cur" class="label">Current password</label>
+        <input id="cur" name="current" type="password" autocomplete="current-password" required>
+        <label for="npw" class="label">New password (at least 8 characters)</label>
+        <input id="npw" name="password" type="password" autocomplete="new-password" minlength="8" required>
+        <label for="npw2" class="label">New password again</label>
+        <input id="npw2" name="password2" type="password" autocomplete="new-password" minlength="8" required>
+        ${a.pwError ? `<div class="note error" role="alert">${esc(a.pwError)}</div>` : ''}
+        <button class="btn primary wide" type="submit" ${a.busy ? 'disabled' : ''}>Change password</button>
+        <p class="footnote">Your other devices will be signed out.</p>
+      </form>
+    </div>
+
+    <div class="section"><h2>Devices</h2>
+      <p class="footnote left">Signed in somewhere you shouldn't be, or lost a phone? This signs you out on every device, this one included.</p>
+      <button class="btn wide" data-action="signouteverywhere">Sign out on all devices</button>
+    </div>
+
+    <div class="section"><h2>Delete account</h2>
+      <form class="signin" data-form="deleteaccount">
+        <p class="footnote left">Deletes your account and every book on it, for good.${state.me?.isAdmin ? ' As the admin, remove everyone else on the People page first.' : ''}</p>
+        <label for="dpw" class="label">Your password, to confirm</label>
+        <input id="dpw" name="password" type="password" autocomplete="current-password" required>
+        ${a.delError ? `<div class="note error" role="alert">${esc(a.delError)}</div>` : ''}
+        <button class="btn wide danger" type="submit">Delete my account</button>
+      </form>
+    </div>
+    <a class="link-btn" href="#shelf">Back to your shelf</a>`;
+}
+
+function signedOutHere(message) {
+  state.me = null;
+  state.books = [];
+  state.loaded = false;
+  state.people = null;
+  state.account = null;
+  passed.length = 0;
+  state.needSignIn = true;
+  location.hash = '#signin';
+  render();
+  if (message) toast(message);
+}
+
+async function changePassword(form) {
+  const data = new FormData(form);
+  state.account = { busy: false };
+  if (data.get('password') !== data.get('password2')) {
+    state.account.pwError = "The two new passwords don't match.";
+    return render();
+  }
+  state.account.busy = true;
+  render();
+  try {
+    await api('/api/account/password', { method: 'POST', body: { current: data.get('current'), password: data.get('password') } });
+    state.account = {};
+    render();
+    toast('Password changed. Your other devices are signed out.');
+  } catch (err) {
+    state.account = { pwError: err.message };
+    render();
+  }
+}
+
+async function deleteAccount(form) {
+  const password = new FormData(form).get('password');
+  if (!confirm("Delete your account and all your books for good? This can't be undone.")) return;
+  try {
+    await api('/api/account', { method: 'DELETE', body: { password } });
+    signedOutHere('Your account has been deleted');
+  } catch (err) {
+    state.account = { delError: err.message };
+    render();
+  }
+}
+
 async function loadPeople() {
   try {
     const { users } = await api('/api/users');
@@ -493,6 +575,10 @@ function viewPeople() {
     <button class="btn primary wide" data-action="invite">Invite a friend</button>
     ${linkBox}
     <div class="section"><h2>Using the app</h2>${list}</div>
+    <div class="section"><h2>If something looks wrong</h2>
+      <p class="footnote left">Signs out every person on every device, you included, and cancels any invite or reset links not yet used. Everyone keeps their books and password.</p>
+      <button class="btn wide danger" data-action="signouteveryone">Sign everyone out</button>
+    </div>
     <a class="link-btn" href="#shelf">Back to your shelf</a>`;
 }
 
@@ -529,14 +615,14 @@ function render() {
   }
   if (!state.loaded) return;
 
-  const views = { choose: viewChoose, inbox: viewInbox, add: viewAdd, shelf: viewShelf, people: viewPeople };
+  const views = { choose: viewChoose, inbox: viewInbox, add: viewAdd, shelf: viewShelf, people: viewPeople, account: viewAccount };
   app.innerHTML = (views[state.view] ?? viewChoose)();
   if (state.view === 'choose' && !state.open) attachSwipe();
 }
 
 function route() {
   const [name, query] = location.hash.replace(/^#/, '').split('?');
-  const view = ['choose', 'inbox', 'add', 'shelf', 'people', 'join'].includes(name) ? name : 'choose';
+  const view = ['choose', 'inbox', 'add', 'shelf', 'people', 'join', 'account'].includes(name) ? name : 'choose';
   if (view !== state.view) {
     state.open = false;
     state.expanded = false;
@@ -545,6 +631,7 @@ function route() {
   state.params = new URLSearchParams(query ?? '');
   if (view === 'inbox' && state.params.get('job')) watchJob(Number(state.params.get('job')));
   if (view === 'join' && state.params.get('code') && state.join?.code !== state.params.get('code')) loadInvite(state.params.get('code'));
+  if (view === 'account') state.account = null;
   if (view === 'people') {
     state.inviteLink = null;
     loadPeople();
@@ -730,14 +817,17 @@ const actions = {
   },
   async signout() {
     await api('/api/logout', { method: 'POST' });
-    state.me = null;
-    state.books = [];
-    state.loaded = false;
-    state.people = null;
-    passed.length = 0;
-    state.needSignIn = true;
-    location.hash = '#signin';
-    render();
+    signedOutHere();
+  },
+  async signouteverywhere() {
+    if (!confirm('Sign out on every device, including this one?')) return;
+    await api('/api/account/signout-everywhere', { method: 'POST' });
+    signedOutHere('Signed out on all devices');
+  },
+  async signouteveryone() {
+    if (!confirm('Sign out every person on every device, including you? Unused invite and reset links will stop working too.')) return;
+    await api('/api/admin/signout-everyone', { method: 'POST' });
+    signedOutHere('Everyone has been signed out');
   },
   async invite(_, el) {
     el.disabled = true;
@@ -974,6 +1064,14 @@ app.addEventListener('submit', (e) => {
   if (e.target.dataset.form === 'join') {
     e.preventDefault();
     join(e.target);
+  }
+  if (e.target.dataset.form === 'password') {
+    e.preventDefault();
+    changePassword(e.target);
+  }
+  if (e.target.dataset.form === 'deleteaccount') {
+    e.preventDefault();
+    deleteAccount(e.target);
   }
 });
 

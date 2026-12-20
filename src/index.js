@@ -498,7 +498,9 @@ function nowIso(offsetMs = 0) {
 // any books saved before accounts existed; after that APP_PASSWORD isn't used for anything.
 
 const COOKIE = 'rr_session';
-const SESSION_SECONDS = 365 * 24 * 60 * 60;
+// Sign-ins last 90 days, and are renewed (for another 90) once a week while the app is in use.
+const SESSION_SECONDS = 90 * 24 * 60 * 60;
+const RENEW_AFTER_SECONDS = 7 * 24 * 60 * 60;
 const INVITE_DAYS = 7;
 const PBKDF2_ITERATIONS = 100000; // the most Cloudflare Workers allow
 
@@ -572,9 +574,15 @@ function publicUser(u) {
   return { id: u.id, name: u.name, isAdmin: Boolean(u.is_admin) };
 }
 
-// Returns { user } when signed in, or { state: 'signin' | 'unset' }.
+function isLocalhost(request) {
+  const host = new URL(request.url).hostname;
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+}
+
+// Returns { user, renew } when signed in, or { state: 'signin' | 'unset' }.
 async function currentUser(request, env) {
-  if (env.ALLOW_NO_ACCESS === 'true') {
+  // The testing shortcut works only on your own computer, never on the live app.
+  if (env.ALLOW_NO_ACCESS === 'true' && isLocalhost(request)) {
     // Local testing only: act as the first admin, creating one if needed.
     let user = await env.DB.prepare('SELECT * FROM users WHERE is_admin = 1 ORDER BY id LIMIT 1').first();
     if (!user) {
@@ -593,7 +601,8 @@ async function currentUser(request, env) {
   if (!sameString(sig, await hmac(await getSessionSecret(env), `session:${id}.${version}.${expires}`))) return { state: 'signin' };
   const user = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(Number(id)).first();
   if (!user || String(user.session_version) !== version) return { state: 'signin' };
-  return { user };
+  const renew = Number(expires) - Date.now() / 1000 < SESSION_SECONDS - RENEW_AFTER_SECONDS;
+  return { user, renew };
 }
 
 const slow = () => new Promise((r) => setTimeout(r, 1000)); // slows down password guessing
@@ -606,8 +615,11 @@ const FAILS_HERE = 30;
 const FAILS_PER_NAME_ANYWHERE = 200;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
 
-function clientIp(request) {
-  return request.headers.get('CF-Connecting-IP') ?? 'unknown';
+// Internet addresses are stored scrambled (a keyed hash), never as readable addresses, and
+// are deleted after a day along with the rest of the wrong-password record.
+async function clientIp(request, env) {
+  const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
+  return (await hmac(await getSessionSecret(env), `ip:${ip}`)).slice(0, 32);
 }
 
 async function checkNotLockedOut(env, nameKey, ip) {
@@ -641,7 +653,7 @@ async function handleLogin(request, env) {
   if (!name || !password) throw new HttpError(400, 'Enter your name and password.');
   if (password.length > 200) throw new HttpError(400, "That name and password don't match.");
   const nameKey = name.slice(0, 40).toLowerCase();
-  await checkNotLockedOut(env, nameKey, clientIp(request));
+  await checkNotLockedOut(env, nameKey, await clientIp(request, env));
 
   const { count } = await env.DB.prepare('SELECT COUNT(*) AS count FROM users').first();
   if (count === 0) {
@@ -652,7 +664,7 @@ async function handleLogin(request, env) {
     const key = toHex(crypto.getRandomValues(new Uint8Array(16)));
     const ok = sameString(await hmac(key, password), await hmac(key, env.APP_PASSWORD));
     if (!ok) {
-      await recordFailure(env, nameKey, clientIp(request));
+      await recordFailure(env, nameKey, await clientIp(request, env));
       throw new HttpError(401, 'To set up the app, sign in with your name and the app password (APP_PASSWORD).');
     }
     // Only ever succeeds once, even if two people try at the same moment.
@@ -673,7 +685,7 @@ async function handleLogin(request, env) {
 
   const user = await env.DB.prepare('SELECT * FROM users WHERE name_key = ?').bind(nameKey).first();
   if (!user || !(await checkPassword(password, user.password_hash))) {
-    await recordFailure(env, nameKey, clientIp(request));
+    await recordFailure(env, nameKey, await clientIp(request, env));
     throw new HttpError(401, "That name and password don't match.");
   }
   await env.DB.prepare('DELETE FROM login_failures WHERE name_key = ?').bind(nameKey).run();
@@ -897,8 +909,56 @@ async function handleApi(request, env, url, ctx, user) {
     return json({ status, found: row.found, duplicates: row.duplicates, error, ageSeconds });
   }
 
+  // --- Your own account ---
+  if (pathname === '/api/account/password' && method === 'POST') {
+    const input = (await request.json().catch(() => null)) ?? {};
+    const current = typeof input.current === 'string' ? input.current : '';
+    const next = typeof input.password === 'string' ? input.password : '';
+    const ip = await clientIp(request, env);
+    await checkNotLockedOut(env, user.name_key, ip);
+    if (!(await checkPassword(current, user.password_hash))) {
+      await recordFailure(env, user.name_key, ip);
+      throw new HttpError(401, "Your current password isn't right.");
+    }
+    if (next.length < 8) throw new HttpError(400, 'Choose a new password of at least 8 characters.');
+    if (next.length > 200) throw new HttpError(400, 'That password is too long.');
+    // Every other device is signed out; this one gets a fresh sign-in.
+    const updated = await env.DB.prepare(
+      'UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ? RETURNING *'
+    )
+      .bind(await hashPassword(next), uid)
+      .first();
+    return json({ ok: true }, 200, { 'Set-Cookie': await sessionCookie(env, updated) });
+  }
+
+  if (pathname === '/api/account/signout-everywhere' && method === 'POST') {
+    await env.DB.prepare('UPDATE users SET session_version = session_version + 1 WHERE id = ?').bind(uid).run();
+    return json({ ok: true }, 200, { 'Set-Cookie': clearCookie });
+  }
+
+  if (pathname === '/api/account' && method === 'DELETE') {
+    const input = (await request.json().catch(() => null)) ?? {};
+    const ip = await clientIp(request, env);
+    await checkNotLockedOut(env, user.name_key, ip);
+    if (!(await checkPassword(typeof input.password === 'string' ? input.password : '', user.password_hash))) {
+      await recordFailure(env, user.name_key, ip);
+      throw new HttpError(401, "That password isn't right.");
+    }
+    if (user.is_admin) {
+      const others = await env.DB.prepare('SELECT COUNT(*) AS n FROM users WHERE id != ?').bind(uid).first();
+      if (others.n > 0) throw new HttpError(400, 'As the admin, remove everyone else on the People page before deleting your own account.');
+    }
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM books WHERE user_id = ?').bind(uid),
+      env.DB.prepare('DELETE FROM jobs WHERE user_id = ?').bind(uid),
+      env.DB.prepare('DELETE FROM invites WHERE user_id = ? OR created_by = ?').bind(uid, uid),
+      env.DB.prepare('DELETE FROM users WHERE id = ?').bind(uid),
+    ]);
+    return json({ ok: true }, 200, { 'Set-Cookie': clearCookie });
+  }
+
   // --- People (admin only) ---
-  if (pathname.startsWith('/api/users') || pathname === '/api/invites') {
+  if (pathname.startsWith('/api/users') || pathname === '/api/invites' || pathname.startsWith('/api/admin/')) {
     if (!user.is_admin) throw new HttpError(403, 'Only the admin can manage people.');
   }
 
@@ -926,6 +986,16 @@ async function handleApi(request, env, url, ctx, user) {
       .bind(code, forUser?.id ?? null, uid, expiresAt)
       .run();
     return json({ url: new URL(`/#join?code=${code}`, request.url).toString(), expiresAt, forName: forUser?.name ?? null }, 201);
+  }
+
+  // If anything ever looks wrong: every device, for every person, must sign in again,
+  // and any invite or reset links not yet used stop working.
+  if (pathname === '/api/admin/signout-everyone' && method === 'POST') {
+    await env.DB.batch([
+      env.DB.prepare('UPDATE users SET session_version = session_version + 1'),
+      env.DB.prepare('UPDATE invites SET used_at = ? WHERE used_at IS NULL').bind(nowIso()),
+    ]);
+    return json({ ok: true }, 200, { 'Set-Cookie': clearCookie });
   }
 
   const someone = pathname.match(/^\/api\/users\/(\d+)$/);
@@ -971,7 +1041,7 @@ export default {
         return json({ valid: Boolean(invite), reset: Boolean(invite?.user_id), name: invite?.for_name ?? null });
       }
 
-      const { user, state } = await currentUser(request, env);
+      const { user, state, renew } = await currentUser(request, env);
       if (!user) {
         if (isShare) return Response.redirect(new URL('/#signin', request.url), 303);
         const error =
@@ -982,7 +1052,9 @@ export default {
       }
 
       if (isShare) return await handleShare(request, env, ctx, user);
-      return await handleApi(request, env, url, ctx, user);
+      const res = await handleApi(request, env, url, ctx, user);
+      if (renew && !res.headers.has('Set-Cookie')) res.headers.append('Set-Cookie', await sessionCookie(env, user));
+      return res;
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
       if (status === 500) console.error(err);

@@ -74,20 +74,29 @@ Everyone's screenshots are read with your Gemini key, so each person can have up
 
 ## Security
 
-- **Keys stay on the server.** `GEMINI_API_KEY`, `GOOGLE_BOOKS_KEY` and `APP_PASSWORD` are Cloudflare secrets. They're never in this repository and never sent to anyone's phone or browser.
-- **Passwords** are stored only as salted PBKDF2 hashes. Wrong passwords are limited per device's internet address (10 tries at a name, 30 in all, per 15 minutes), so someone guessing gets locked out without locking anyone else out.
-- **Sign-in cookies** are signed with a random secret the app creates for itself, kept in the database, so a cookie can't be used to work out anyone's password. Resetting someone's password signs them out everywhere; removing someone locks them out at once.
-- **Private lists:** every request only ever reads or changes the signed-in person's own books.
+**What the app can reach.** The running app can only use its own database, its own files and the secrets you gave it. It holds no Cloudflare or GitHub login or token, so nobody using the app (or anyone who got into someone's account) can reach your Cloudflare or GitHub accounts through it.
+
+**What protects people's accounts**
+
+- **Keys stay on the server.** `GEMINI_API_KEY`, `GOOGLE_BOOKS_KEY` and `APP_PASSWORD` are Cloudflare secrets: never in this repository, never sent to a phone or browser, and Cloudflare won't show them again once saved.
+- **Passwords** are stored only as salted PBKDF2 hashes.
+- **Guessing is limited** per device's internet address (10 tries at a name, 30 in all, per 15 minutes), so someone guessing gets locked out without locking anyone else out. Those addresses are stored scrambled and deleted after a day.
+- **Sign-ins** last 90 days and renew weekly while the app is used. Cookies are signed with a random secret the app makes for itself, so a cookie can't be used to work out any password.
+- **Account page** (Shelf → Account): change your password (signs out your other devices), sign out on all devices, or delete your account and all its books.
+- **People page** (admin): remove someone (deletes their account and books at once), or **Sign everyone out**, which also cancels unused invite and reset links.
+- **Private lists:** every request only reads or changes the signed-in person's own books.
 - **Invite and reset links** are long random codes that work once and expire after a week.
-- **The app's pages** are sent with a strict Content Security Policy, and can't be embedded in other sites.
-- `APP_PASSWORD` is only used to set up the first admin. Once you've signed in, you can delete that secret if you like.
+- **The app's pages** are sent with a strict Content Security Policy and can't be embedded in other sites.
+- **The local testing shortcut** (`ALLOW_NO_ACCESS`) only works on `localhost`, so setting it on the live app by mistake does nothing.
+- `APP_PASSWORD` is only used to set up the first admin. Once you've signed in, change your own password on the Account page and delete the `APP_PASSWORD` secret.
 
-Worth doing yourself:
+**What protects the app: your own accounts.** Whoever can change the code on GitHub or the settings in Cloudflare controls the app and everything in it, so these matter most:
 
-- Turn on two-factor sign-in for your Cloudflare, GitHub and Google accounts. Anyone who gets into those gets the app.
-- In Google Cloud → **Credentials**, restrict the Gemini key to the **Generative Language API** and the Books key to the **Books API**.
-- Keep billing switched off on that Google Cloud project, so a leaked key can't cost money.
-- As the person hosting it, you could see everyone's lists in the Cloudflare D1 console. The app doesn't show them to you, but it's fair to tell your friends that.
+- **Cloudflare:** turn on two-factor sign-in (an authenticator app or security key). Under **Manage account → Members**, check you're the only member. Under **My Profile → API Tokens**, delete any tokens you don't use; this app doesn't need any.
+- **GitHub:** turn on two-factor sign-in. In the repository's **Settings → Collaborators**, make sure no one else has write access. Under your account's **Settings → Applications → Installed GitHub Apps**, limit Cloudflare's and Claude's apps to just this repository, and remove Claude's when you no longer want changes made for you. The repository is public, so strangers can suggest changes (pull requests). Those never go live unless you merge them, so don't merge any you don't understand.
+- **Google:** turn on two-factor sign-in. In Google Cloud → **Credentials**, restrict the Gemini key to the **Generative Language API** and the Books key to the **Books API**. Keep billing switched off on that project, so a leaked key can't cost money.
+
+**Being upfront with friends:** as the host, you could see everyone's lists in the Cloudflare D1 console. The app never shows them to you, but it's fair to tell people. Gemini's free tier may use the screenshots sent to it to improve Google's products.
 
 ## Running it on your computer
 

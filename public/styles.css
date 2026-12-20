@@ -288,3 +288,6 @@ a:hover { color: var(--oxblood-dark); }
   border: 1px solid var(--rule); background: var(--paper); color: var(--ink); font: inherit; font-size: 13px;
 }
 .row-actions-inline { display: flex; gap: 8px; flex-wrap: wrap; }
+.btn.danger { border-color: #C9A49A; color: #7A2B1E; }
+.btn.danger:hover { background: #F6E9E4; }
+.footnote.left { text-align: left; margin-bottom: 10px; }
