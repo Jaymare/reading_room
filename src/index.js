@@ -61,6 +61,11 @@ const SCHEMA = [
     expires_at TEXT NOT NULL,
     used_at TEXT
   )`,
+  // App-wide values, such as the random secret that signs sign-in cookies.
+  `CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+  // Recent wrong passwords, to stop anyone guessing for long.
+  `CREATE TABLE IF NOT EXISTS login_failures (name_key TEXT NOT NULL, at TEXT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS login_failures_at ON login_failures (at)`,
 ];
 
 // Columns added after the first version. Adding one that already exists fails harmlessly.
@@ -320,7 +325,10 @@ async function googleBooks(title, author, limit = 1, env = {}) {
       coverUrl: thumb ? thumb.replace(/^http:/, 'https:').replace('&edge=curl', '') : null,
       description: v.description ? stripHtml(v.description) : null,
       isbn,
-      previewUrl: access.viewability && access.viewability !== 'NO_PAGES' ? v.previewLink ?? null : null,
+      previewUrl:
+        access.viewability && access.viewability !== 'NO_PAGES' && /^https?:\/\//.test(v.previewLink ?? '')
+          ? v.previewLink.replace(/^http:/, 'https:')
+          : null,
     };
   });
 }
@@ -465,7 +473,12 @@ class HttpError extends Error {
 function json(data, status = 200, headers = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers },
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...headers,
+    },
   });
 }
 
@@ -477,10 +490,11 @@ function nowIso(offsetMs = 0) {
 // Accounts and signing in
 // ---------------------------------------------------------------------------
 // Each person signs in with a name and password. Passwords are stored only as PBKDF2 hashes.
-// Signing in gives the browser a cookie, valid for a year, signed with the APP_PASSWORD secret.
-// Changing APP_PASSWORD signs everyone out; resetting one person's password signs just them out.
-// The first person to sign in, using the APP_PASSWORD itself, becomes the admin and keeps any
-// books saved before accounts existed.
+// Signing in gives the browser a cookie, valid for a year, signed with a long random secret that
+// the app makes for itself and keeps in the database. It is never a password anyone chose, so a
+// cookie can't be used to work out a password. Resetting a person's password signs them out
+// everywhere. The first person to sign in, using the APP_PASSWORD, becomes the admin and keeps
+// any books saved before accounts existed; after that APP_PASSWORD isn't used for anything.
 
 const COOKIE = 'rr_session';
 const SESSION_SECONDS = 365 * 24 * 60 * 60;
@@ -536,12 +550,22 @@ function readCookie(request, name) {
 async function sessionCookie(env, user) {
   const expires = Math.floor(Date.now() / 1000) + SESSION_SECONDS;
   const payload = `${user.id}.${user.session_version}.${expires}`;
-  const value = `${payload}.${await hmac(env.APP_PASSWORD, `session:${payload}`)}`;
+  const value = `${payload}.${await hmac(await getSessionSecret(env), `session:${payload}`)}`;
   // SameSite=None so the cookie also comes along when Android hands a shared screenshot to the app.
   return `${COOKIE}=${value}; Path=/; Max-Age=${SESSION_SECONDS}; HttpOnly; Secure; SameSite=None`;
 }
 
 const clearCookie = `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None`;
+
+let sessionSecret = null;
+async function getSessionSecret(env) {
+  if (sessionSecret) return sessionSecret;
+  const fresh = toHex(crypto.getRandomValues(new Uint8Array(32)));
+  await env.DB.prepare(`INSERT OR IGNORE INTO settings (key, value) VALUES ('session_secret', ?)`).bind(fresh).run();
+  const row = await env.DB.prepare(`SELECT value FROM settings WHERE key = 'session_secret'`).first();
+  sessionSecret = row.value;
+  return sessionSecret;
+}
 
 function publicUser(u) {
   return { id: u.id, name: u.name, isAdmin: Boolean(u.is_admin) };
@@ -560,13 +584,12 @@ async function currentUser(request, env) {
     }
     return { user };
   }
-  if (!env.APP_PASSWORD) return { state: 'unset' };
   const value = readCookie(request, COOKIE);
   const parts = value?.split('.') ?? [];
   if (parts.length !== 4) return { state: 'signin' };
   const [id, version, expires, sig] = parts;
   if (Number(expires) < Date.now() / 1000) return { state: 'signin' };
-  if (!sameString(sig, await hmac(env.APP_PASSWORD, `session:${id}.${version}.${expires}`))) return { state: 'signin' };
+  if (!sameString(sig, await hmac(await getSessionSecret(env), `session:${id}.${version}.${expires}`))) return { state: 'signin' };
   const user = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(Number(id)).first();
   if (!user || String(user.session_version) !== version) return { state: 'signin' };
   return { user };
@@ -574,28 +597,59 @@ async function currentUser(request, env) {
 
 const slow = () => new Promise((r) => setTimeout(r, 1000)); // slows down password guessing
 
-async function handleLogin(request, env) {
-  if (!env.APP_PASSWORD) {
-    throw new HttpError(503, 'The app has no APP_PASSWORD secret yet, so it is switched off. See the README, step 4.');
+// At most 10 wrong passwords per name, and 100 across the whole app, in any 15 minutes.
+const FAILS_PER_NAME = 10;
+const FAILS_IN_TOTAL = 100;
+const FAIL_WINDOW_MS = 15 * 60 * 1000;
+
+async function checkNotLockedOut(env, nameKey) {
+  const since = nowIso(-FAIL_WINDOW_MS);
+  const [mine, all] = await env.DB.batch([
+    env.DB.prepare('SELECT COUNT(*) AS n FROM login_failures WHERE name_key = ? AND at > ?').bind(nameKey, since),
+    env.DB.prepare('SELECT COUNT(*) AS n FROM login_failures WHERE at > ?').bind(since),
+  ]);
+  if (mine.results[0].n >= FAILS_PER_NAME || all.results[0].n >= FAILS_IN_TOTAL) {
+    throw new HttpError(429, 'Too many wrong passwords. Wait 15 minutes and try again.');
   }
+}
+
+async function recordFailure(env, nameKey) {
+  await env.DB.batch([
+    env.DB.prepare('INSERT INTO login_failures (name_key, at) VALUES (?, ?)').bind(nameKey, nowIso()),
+    env.DB.prepare('DELETE FROM login_failures WHERE at < ?').bind(nowIso(-24 * 60 * 60 * 1000)),
+  ]);
+  await slow();
+}
+
+async function handleLogin(request, env) {
   const input = await request.json().catch(() => ({}));
   const name = typeof input.name === 'string' ? input.name.trim() : '';
   const password = typeof input.password === 'string' ? input.password : '';
   if (!name || !password) throw new HttpError(400, 'Enter your name and password.');
+  if (password.length > 200) throw new HttpError(400, "That name and password don't match.");
+  const nameKey = name.slice(0, 40).toLowerCase();
+  await checkNotLockedOut(env, nameKey);
 
   const { count } = await env.DB.prepare('SELECT COUNT(*) AS count FROM users').first();
   if (count === 0) {
     // Nobody has an account yet: the APP_PASSWORD sets up the first one, as the admin.
-    const ok = sameString(await hmac(env.APP_PASSWORD, `pw:${password}`), await hmac(env.APP_PASSWORD, `pw:${env.APP_PASSWORD}`));
+    if (!env.APP_PASSWORD) {
+      throw new HttpError(503, 'The app has no APP_PASSWORD secret yet, so it is switched off. See the README, step 4.');
+    }
+    const key = toHex(crypto.getRandomValues(new Uint8Array(16)));
+    const ok = sameString(await hmac(key, password), await hmac(key, env.APP_PASSWORD));
     if (!ok) {
-      await slow();
+      await recordFailure(env, nameKey);
       throw new HttpError(401, 'To set up the app, sign in with your name and the app password (APP_PASSWORD).');
     }
+    // Only ever succeeds once, even if two people try at the same moment.
     const user = await env.DB.prepare(
-      `INSERT INTO users (name, name_key, password_hash, is_admin) VALUES (?, ?, ?, 1) RETURNING *`
+      `INSERT INTO users (name, name_key, password_hash, is_admin)
+       SELECT ?, ?, ?, 1 WHERE NOT EXISTS (SELECT 1 FROM users) RETURNING *`
     )
-      .bind(name.slice(0, 40), name.slice(0, 40).toLowerCase(), await hashPassword(password))
+      .bind(name.slice(0, 40), nameKey, await hashPassword(password))
       .first();
+    if (!user) throw new HttpError(409, 'The app has just been set up. Sign in again.');
     // Books saved before there were accounts belong to the admin.
     await env.DB.batch([
       env.DB.prepare('UPDATE books SET user_id = ? WHERE user_id IS NULL').bind(user.id),
@@ -604,11 +658,12 @@ async function handleLogin(request, env) {
     return json({ user: publicUser(user), created: true }, 200, { 'Set-Cookie': await sessionCookie(env, user) });
   }
 
-  const user = await env.DB.prepare('SELECT * FROM users WHERE name_key = ?').bind(name.toLowerCase()).first();
+  const user = await env.DB.prepare('SELECT * FROM users WHERE name_key = ?').bind(nameKey).first();
   if (!user || !(await checkPassword(password, user.password_hash))) {
-    await slow();
+    await recordFailure(env, nameKey);
     throw new HttpError(401, "That name and password don't match.");
   }
+  await env.DB.prepare('DELETE FROM login_failures WHERE name_key = ?').bind(nameKey).run();
   return json({ user: publicUser(user) }, 200, { 'Set-Cookie': await sessionCookie(env, user) });
 }
 
@@ -625,12 +680,23 @@ async function findInvite(env, code) {
 }
 
 async function handleJoin(request, env) {
-  if (!env.APP_PASSWORD) throw new HttpError(503, 'The app is switched off.');
   const input = await request.json().catch(() => ({}));
   const invite = await findInvite(env, input.code);
   if (!invite) throw new HttpError(410, 'This link has expired or has already been used. Ask for a new one.');
   const password = typeof input.password === 'string' ? input.password : '';
   if (password.length < 8) throw new HttpError(400, 'Choose a password of at least 8 characters.');
+  if (password.length > 200) throw new HttpError(400, 'That password is too long.');
+  const name = invite.user_id ? null : typeof input.name === 'string' ? input.name.trim().slice(0, 40) : '';
+  if (!invite.user_id) {
+    if (!name) throw new HttpError(400, 'Enter your name.');
+    const taken = await env.DB.prepare('SELECT 1 FROM users WHERE name_key = ?').bind(name.toLowerCase()).first();
+    if (taken) throw new HttpError(409, 'Someone already uses that name. Try another, such as adding an initial.');
+  }
+  // Claim the link first, so two people can't use the same one at the same moment.
+  const claimed = await env.DB.prepare('UPDATE invites SET used_at = ? WHERE code = ? AND used_at IS NULL')
+    .bind(nowIso(), invite.code)
+    .run();
+  if (!claimed.meta.changes) throw new HttpError(410, 'This link has already been used. Ask for a new one.');
 
   let user;
   if (invite.user_id) {
@@ -641,15 +707,17 @@ async function handleJoin(request, env) {
       .bind(await hashPassword(password), invite.user_id)
       .first();
   } else {
-    const name = typeof input.name === 'string' ? input.name.trim().slice(0, 40) : '';
-    if (!name) throw new HttpError(400, 'Enter your name.');
-    const taken = await env.DB.prepare('SELECT 1 FROM users WHERE name_key = ?').bind(name.toLowerCase()).first();
-    if (taken) throw new HttpError(409, 'Someone already uses that name. Try another, such as adding an initial.');
-    user = await env.DB.prepare('INSERT INTO users (name, name_key, password_hash) VALUES (?, ?, ?) RETURNING *')
-      .bind(name, name.toLowerCase(), await hashPassword(password))
-      .first();
+    try {
+      user = await env.DB.prepare('INSERT INTO users (name, name_key, password_hash) VALUES (?, ?, ?) RETURNING *')
+        .bind(name, name.toLowerCase(), await hashPassword(password))
+        .first();
+    } catch (err) {
+      // The name was taken in the meantime: give the link back so it can be used again.
+      await env.DB.prepare('UPDATE invites SET used_at = NULL WHERE code = ?').bind(invite.code).run();
+      if (/UNIQUE/i.test(String(err.message))) throw new HttpError(409, 'Someone already uses that name. Try another.');
+      throw err;
+    }
   }
-  await env.DB.prepare('UPDATE invites SET used_at = ? WHERE code = ?').bind(nowIso(), invite.code).run();
   return json({ user: publicUser(user) }, 200, { 'Set-Cookie': await sessionCookie(env, user) });
 }
 

@@ -72,6 +72,23 @@ Everyone's screenshots are read with your Gemini key, so each person can have up
 2. Chrome menu → **Add to Home screen** → **Install**.
 3. Now **The Reading Room** appears in the share sheet. In Instagram, take a screenshot, tap **Share** on the preview and choose it.
 
+## Security
+
+- **Keys stay on the server.** `GEMINI_API_KEY`, `GOOGLE_BOOKS_KEY` and `APP_PASSWORD` are Cloudflare secrets. They're never in this repository and never sent to anyone's phone or browser.
+- **Passwords** are stored only as salted PBKDF2 hashes. After 10 wrong passwords for a name (or 100 across the app) in 15 minutes, sign-in pauses for 15 minutes.
+- **Sign-in cookies** are signed with a random secret the app creates for itself, kept in the database, so a cookie can't be used to work out anyone's password. Resetting someone's password signs them out everywhere; removing someone locks them out at once.
+- **Private lists:** every request only ever reads or changes the signed-in person's own books.
+- **Invite and reset links** are long random codes that work once and expire after a week.
+- **The app's pages** are sent with a strict Content Security Policy, and can't be embedded in other sites.
+- `APP_PASSWORD` is only used to set up the first admin. Once you've signed in, you can delete that secret if you like.
+
+Worth doing yourself:
+
+- Turn on two-factor sign-in for your Cloudflare, GitHub and Google accounts. Anyone who gets into those gets the app.
+- In Google Cloud → **Credentials**, restrict the Gemini key to the **Generative Language API** and the Books key to the **Books API**.
+- Keep billing switched off on that Google Cloud project, so a leaked key can't cost money.
+- As the person hosting it, you could see everyone's lists in the Cloudflare D1 console. The app doesn't show them to you, but it's fair to tell your friends that.
+
 ## Running it on your computer
 
 ```sh
