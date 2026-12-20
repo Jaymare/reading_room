@@ -6,7 +6,7 @@ A small personal app for saving books you see on Instagram and choosing what to 
 - **Share a post's link** and the app opens **Add** with the link saved, so you can type the title.
 - **Search** by title or author to add a book by hand.
 - **Choose** shows your pile one cover at a time. Swipe right (or tap **Read next**) to pick it, or left (**Not now**) to send it to the back. Tap the cover to open the jacket: blurb, opening line and a preview link when there is one.
-- **Shelf** lists what's up next, what's on the pile and what you've read.
+- **Shelf** lists what's up next, what's on the pile, what you've read and what you've put away. **Put away** takes a book off the pile but keeps it (with Undo); **Delete** removes it for good. Both are also at the bottom of the opened jacket.
 
 It's one Cloudflare Worker. `public/` is the app (plain HTML, CSS and JavaScript, no build step). `src/index.js` is the small server: it stores books in a Cloudflare D1 database, looks books up in Open Library and Google Books, and sends screenshots to Gemini. Book data comes from Open Library (search, covers, first lines) and Google Books (blurbs, previews); neither needs a key.
 

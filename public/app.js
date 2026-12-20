@@ -81,12 +81,30 @@ async function api(path, { method = 'GET', body } = {}) {
 }
 
 let toastTimer;
-function toast(message) {
-  toastEl.textContent = message;
+let toastAction = null;
+// A short message at the bottom of the screen, optionally with one button (such as Undo).
+function toast(message, action = null) {
+  toastAction = action;
+  toastEl.innerHTML = `<span>${esc(message)}</span>${action ? `<button type="button">${esc(action.label)}</button>` : ''}`;
   toastEl.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (toastEl.hidden = true), 3200);
+  toastTimer = setTimeout(() => {
+    toastEl.hidden = true;
+    toastAction = null;
+  }, action ? 6000 : 3200);
 }
+
+toastEl.addEventListener('click', async (e) => {
+  if (!e.target.closest('button') || !toastAction) return;
+  const { fn } = toastAction;
+  toastAction = null;
+  toastEl.hidden = true;
+  try {
+    await fn();
+  } catch (err) {
+    toast(err.message);
+  }
+});
 
 function byStatus(status) {
   return state.books.filter((b) => b.status === status);
@@ -225,6 +243,11 @@ function jacket(b) {
       </span>
       <button type="button" class="link-btn" data-action="close">Back to cover</button>
     </div>
+    <div class="jacket-tools">
+      <button type="button" class="link-btn" data-action="archive" data-id="${b.id}">Put away</button>
+      <span aria-hidden="true">·</span>
+      <button type="button" class="link-btn" data-action="remove" data-id="${b.id}">Delete</button>
+    </div>
   </article>`;
 }
 
@@ -271,7 +294,7 @@ function resultsHtml() {
   if (!state.query || state.query.length < 2) return '';
   if (!state.results.length) return `<p class="footnote">Nothing found for “${esc(state.query)}”.</p>`;
   return `<ul class="rows">${state.results.map((r, i) => {
-    const onList = state.books.some((b) => b.title.toLowerCase() === r.title.toLowerCase() && b.status !== 'read');
+    const onList = state.books.some((b) => b.title.toLowerCase() === r.title.toLowerCase() && !['read', 'archived'].includes(b.status));
     return row(
       r,
       onList
@@ -286,7 +309,8 @@ function viewShelf() {
   const next = byStatus('next');
   const tbr = pile();
   const read = byStatus('read').sort((a, b) => (b.finishedAt ?? '').localeCompare(a.finishedAt ?? ''));
-  if (!next.length && !tbr.length && !read.length) {
+  const away = byStatus('archived');
+  if (!next.length && !tbr.length && !read.length && !away.length) {
     return `${masthead('Your shelf')}<div class="empty"><p>No books yet.</p><a class="btn primary" href="#add">Add a book</a></div>`;
   }
   const section = (title, books, actions, note) =>
@@ -299,11 +323,16 @@ function viewShelf() {
               <button class="btn small" data-action="unpick" data-id="${b.id}">Back to pile</button>`,
       (b) => esc(joinDots([b.pages && `${b.pages} pp`, hoursFor(b.pages)])))}
     ${section('On the pile', tbr,
-      (b) => `<button class="btn small" data-action="remove" data-id="${b.id}">Remove</button>`,
+      (b) => `<button class="btn small" data-action="archive" data-id="${b.id}">Put away</button>
+              <button class="btn small" data-action="remove" data-id="${b.id}">Delete</button>`,
       (b) => esc(joinDots([`Added ${shortDate(b.addedAt)}`, sourceLabel(b)])))}
     ${section('Read', read,
-      (b) => `<button class="btn small" data-action="remove" data-id="${b.id}">Remove</button>`,
-      (b) => esc(b.finishedAt ? `Finished ${shortDate(b.finishedAt)}` : ''))}`;
+      (b) => `<button class="btn small" data-action="remove" data-id="${b.id}">Delete</button>`,
+      (b) => esc(b.finishedAt ? `Finished ${shortDate(b.finishedAt)}` : ''))}
+    ${section('Put away', away,
+      (b) => `<button class="btn small" data-action="unpick" data-id="${b.id}">Back to pile</button>
+              <button class="btn small" data-action="remove" data-id="${b.id}">Delete</button>`,
+      () => 'Kept, but off your pile')}`;
 }
 
 function viewSignIn() {
@@ -484,10 +513,28 @@ const actions = {
   },
   async remove(id) {
     const b = state.books.find((x) => x.id === id);
-    if (!b || !confirm(`Remove ${b.title} from your list?`)) return;
+    if (!b || !confirm(`Delete ${b.title} for good?\n\nThis can't be undone. To keep it but take it off your pile, use Put away instead.`)) return;
     await api(`/api/books/${id}`, { method: 'DELETE' });
     state.books = state.books.filter((x) => x.id !== id);
+    state.open = false;
     render();
+    toast(`Deleted ${b.title}`);
+  },
+  async archive(id) {
+    const before = state.books.find((x) => x.id === id);
+    if (!before) return;
+    const previous = before.status;
+    const b = await patch(id, { status: 'archived' });
+    state.open = false;
+    state.expanded = false;
+    render();
+    toast(`Put away ${b.title}`, {
+      label: 'Undo',
+      fn: async () => {
+        await patch(id, { status: previous });
+        render();
+      },
+    });
   },
   reload() {
     state.loadError = null;

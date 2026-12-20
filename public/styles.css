@@ -261,3 +261,8 @@ a:hover { color: var(--oxblood-dark); }
 }
 .signin .btn { margin-top: 8px; }
 .tabs[hidden], .toast[hidden] { display: none; }
+
+.jacket-tools { display: flex; justify-content: center; align-items: center; gap: 10px; margin-top: -8px; color: var(--rule); font-size: 13px; }
+.jacket-tools .link-btn { padding: 6px 0; }
+.toast { display: flex; align-items: center; gap: 14px; }
+.toast button { padding: 4px 0; border: none; background: none; color: #E9C9A8; font-weight: 600; font-size: 14px; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }

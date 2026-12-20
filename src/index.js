@@ -2,7 +2,9 @@
 // Serves a small JSON API for the app in public/, and receives screenshots shared from Android.
 
 const USER_AGENT = 'TheReadingRoom/1.0 (personal reading list)';
-const STATUSES = ['inbox', 'tbr', 'next', 'read'];
+// inbox: found in a screenshot, waiting to be checked. tbr: on the pile. next: chosen to read next.
+// read: finished. archived: put away, off the pile but kept.
+const STATUSES = ['inbox', 'tbr', 'next', 'read', 'archived'];
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -73,6 +75,14 @@ async function insertBook(env, book) {
   )
     .bind(book.title)
     .first();
+  if (existing?.status === 'archived') {
+    // Adding a book you'd put away brings it back rather than making a copy.
+    const status = STATUSES.includes(book.status) && book.status !== 'archived' ? book.status : 'tbr';
+    const row = await env.DB.prepare('UPDATE books SET status = ?, skipped_at = NULL WHERE id = ? RETURNING *')
+      .bind(status, existing.id)
+      .first();
+    return { book: toBook(row), duplicate: false, restored: true };
+  }
   if (existing) return { book: toBook(existing), duplicate: true };
 
   const row = await env.DB.prepare(
