@@ -218,7 +218,7 @@ function viewChoose() {
     <div class="actions">
       <button type="button" class="btn primary" data-action="choose">Read next</button>
     </div>
-    <p class="footnote">${upNext ? `Up next: <em>${esc(upNext.title)}</em>  ·  ` : ''}${books.length} on your pile${state.open ? '' : '<br>Swipe left to pass  ·  tap the cover to open it'}</p>
+    <p class="footnote">${upNext ? `Up next: <em>${esc(upNext.title)}</em>  ·  ` : ''}${books.length} on your pile</p>
     <div class="fleuron" aria-hidden="true">❦</div>`;
 }
 
