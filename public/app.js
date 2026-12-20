@@ -315,7 +315,7 @@ function viewShelf() {
   const read = byStatus('read').sort((a, b) => (b.finishedAt ?? '').localeCompare(a.finishedAt ?? ''));
   const away = byStatus('archived');
   if (!next.length && !tbr.length && !read.length && !away.length) {
-    return `${masthead('Your shelf')}<div class="empty"><p>No books yet.</p><a class="btn primary" href="#add">Add a book</a></div>`;
+    return `${masthead('Your shelf')}<div class="empty"><p>No books yet.</p><a class="btn primary" href="#add">Add a book</a></div>${accountFooter()}`;
   }
   const section = (title, books, actions, note) =>
     books.length
@@ -336,35 +336,164 @@ function viewShelf() {
     ${section('Put away', away,
       (b) => `<button class="btn small" data-action="unpick" data-id="${b.id}">Back to pile</button>
               <button class="btn small" data-action="remove" data-id="${b.id}">Delete</button>`,
-      () => 'Kept, but off your pile')}`;
+      () => 'Kept, but off your pile')}
+    ${accountFooter()}`;
+}
+
+function accountFooter() {
+  if (!state.me) return '';
+  return `<div class="account">
+    <div class="double-rule" aria-hidden="true"></div>
+    <p class="footnote">Signed in as <strong>${esc(state.me.name)}</strong></p>
+    <div class="account-links">
+      ${state.me.isAdmin ? `<a href="#people">People</a><span aria-hidden="true">·</span>` : ''}
+      <button type="button" class="link-btn" data-action="signout">Sign out</button>
+    </div>
+  </div>`;
 }
 
 function viewSignIn() {
   return `${masthead('Welcome back')}
     <form class="signin" data-form="signin">
+      <label for="name" class="label">Your name</label>
+      <input id="name" name="name" type="text" autocomplete="username" autocapitalize="words" required>
       <label for="pw" class="label">Password</label>
       <input id="pw" name="password" type="password" autocomplete="current-password" required>
       ${state.signInError ? `<div class="note error" role="alert">${esc(state.signInError)}</div>` : ''}
       <button class="btn primary wide" type="submit" ${state.signingIn ? 'disabled' : ''}>${state.signingIn ? 'Signing in…' : 'Sign in'}</button>
-      <p class="footnote">You'll stay signed in on this device for a year.</p>
+      <p class="footnote">You'll stay signed in on this device for a year.<br>New here? Ask whoever runs the app for an invite link.</p>
     </form>`;
 }
 
-async function signIn(password) {
+async function signIn(name, password) {
   state.signingIn = true;
   state.signInError = null;
   render();
   try {
-    await api('/api/login', { method: 'POST', body: { password } });
-    state.needSignIn = false;
-    state.signingIn = false;
-    if (location.hash === '#signin') location.hash = '#choose';
-    await load();
+    const { user } = await api('/api/login', { method: 'POST', body: { name, password } });
+    signedIn(user);
   } catch (err) {
     state.signingIn = false;
     state.signInError = err.message;
     render();
   }
+}
+
+function signedIn(user) {
+  state.me = user;
+  state.needSignIn = false;
+  state.signingIn = false;
+  state.join = null;
+  if (['#signin', ''].includes(location.hash) || location.hash.startsWith('#join')) location.hash = '#choose';
+  else route();
+  load();
+}
+
+// Joining from an invite link, or choosing a new password from a reset link.
+async function loadInvite(code) {
+  state.join = { code, loading: true };
+  render();
+  try {
+    const info = await api(`/api/invites/${encodeURIComponent(code)}`);
+    state.join = { code, ...info, loading: false };
+  } catch (err) {
+    state.join = { code, loading: false, valid: false, error: err.message };
+  }
+  render();
+}
+
+function viewJoin() {
+  const j = state.join;
+  if (!j || j.loading) return `${masthead('One moment')}<p class="loading">Checking your link…</p>`;
+  if (!j.valid) {
+    return `${masthead('Link expired')}
+      <div class="note">This link has expired or has already been used. Ask whoever sent it for a new one.</div>
+      <a class="btn wide" href="#signin">I already have an account</a>`;
+  }
+  const title = j.reset ? 'New password' : 'Join the Reading Room';
+  const intro = j.reset
+    ? `<p class="footnote">Choose a new password for <strong>${esc(j.name)}</strong>.</p>`
+    : `<p class="footnote">You've been invited. Your books are private to you.</p>`;
+  return `${masthead(title, j.reset ? 'The Reading Room' : "You're invited")}
+    ${intro}
+    <form class="signin" data-form="join">
+      ${j.reset ? '' : `<label for="jname" class="label">Your name</label>
+      <input id="jname" name="name" type="text" autocomplete="username" autocapitalize="words" maxlength="40" required>`}
+      <label for="jpw" class="label">Password (at least 8 characters)</label>
+      <input id="jpw" name="password" type="password" autocomplete="new-password" minlength="8" required>
+      <label for="jpw2" class="label">Password again</label>
+      <input id="jpw2" name="password2" type="password" autocomplete="new-password" minlength="8" required>
+      ${j.error ? `<div class="note error" role="alert">${esc(j.error)}</div>` : ''}
+      <button class="btn primary wide" type="submit" ${j.busy ? 'disabled' : ''}>${j.busy ? 'One moment…' : j.reset ? 'Save password' : 'Join'}</button>
+    </form>`;
+}
+
+async function join(form) {
+  const data = new FormData(form);
+  const j = state.join;
+  if (data.get('password') !== data.get('password2')) {
+    j.error = "The two passwords don't match.";
+    render();
+    return;
+  }
+  j.busy = true;
+  j.error = null;
+  render();
+  try {
+    const { user } = await api('/api/join', { method: 'POST', body: { code: j.code, name: data.get('name'), password: data.get('password') } });
+    toast(j.reset ? 'Password changed' : `Welcome, ${user.name}`);
+    signedIn(user);
+  } catch (err) {
+    j.busy = false;
+    j.error = err.message;
+    render();
+  }
+}
+
+async function loadPeople() {
+  try {
+    const { users } = await api('/api/users');
+    state.people = users;
+  } catch (err) {
+    state.people = [];
+    toast(err.message);
+  }
+  if (state.view === 'people') render();
+}
+
+function viewPeople() {
+  if (!state.me?.isAdmin) return `${masthead('People')}<div class="note">Only the admin can manage people.</div>`;
+  const link = state.inviteLink;
+  const linkBox = link
+    ? `<div class="note invite">
+        <p>${link.forName ? `Send this to <strong>${esc(link.forName)}</strong> so they can choose a new password.` : 'Send this link to your friend.'}
+        It works once, until ${esc(shortDate(link.expiresAt))}.</p>
+        <input class="link-field" type="text" readonly value="${esc(link.url)}" aria-label="Link to send">
+        <div class="row-actions-inline">
+          ${navigator.share ? `<button class="btn small primary" data-action="sharelink">Share…</button>` : ''}
+          <button class="btn small" data-action="copylink">Copy link</button>
+        </div>
+      </div>`
+    : '';
+  const people = state.people;
+  const list = !people
+    ? `<p class="loading">Loading…</p>`
+    : `<ul class="rows">${people.map((u) => `<li class="row person">
+        <div class="avatar" aria-hidden="true">${esc(u.name.slice(0, 1).toUpperCase())}</div>
+        <div class="row-text">
+          <div class="row-title">${esc(u.name)}${u.id === state.me.id ? ' <span class="you">(you)</span>' : ''}</div>
+          <div class="row-note">${esc(joinDots([u.isAdmin && 'Admin', `Joined ${shortDate(u.joinedAt)}`, `${u.books} book${u.books === 1 ? '' : 's'}`]))}</div>
+        </div>
+        ${u.id === state.me.id ? '' : `<div class="row-actions">
+          <button class="btn small" data-action="resetlink" data-id="${u.id}">Password reset link</button>
+          <button class="btn small" data-action="removeperson" data-id="${u.id}">Remove</button>
+        </div>`}
+      </li>`).join('')}</ul>`;
+  return `${masthead('People')}
+    <button class="btn primary wide" data-action="invite">Invite a friend</button>
+    ${linkBox}
+    <div class="section"><h2>Using the app</h2>${list}</div>
+    <a class="link-btn" href="#shelf">Back to your shelf</a>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -381,10 +510,15 @@ function render() {
     else a.removeAttribute('aria-current');
   });
 
-  document.querySelector('.tabs').hidden = !!state.needSignIn;
+  const outside = state.view === 'join' || state.needSignIn;
+  document.querySelector('.tabs').hidden = outside;
+  if (state.view === 'join') {
+    app.innerHTML = viewJoin();
+    return;
+  }
   if (state.needSignIn) {
     app.innerHTML = viewSignIn();
-    document.getElementById('pw')?.focus({ preventScroll: true });
+    document.getElementById('name')?.focus({ preventScroll: true });
     return;
   }
 
@@ -395,14 +529,14 @@ function render() {
   }
   if (!state.loaded) return;
 
-  const views = { choose: viewChoose, inbox: viewInbox, add: viewAdd, shelf: viewShelf };
+  const views = { choose: viewChoose, inbox: viewInbox, add: viewAdd, shelf: viewShelf, people: viewPeople };
   app.innerHTML = (views[state.view] ?? viewChoose)();
   if (state.view === 'choose' && !state.open) attachSwipe();
 }
 
 function route() {
   const [name, query] = location.hash.replace(/^#/, '').split('?');
-  const view = ['choose', 'inbox', 'add', 'shelf'].includes(name) ? name : 'choose';
+  const view = ['choose', 'inbox', 'add', 'shelf', 'people', 'join'].includes(name) ? name : 'choose';
   if (view !== state.view) {
     state.open = false;
     state.expanded = false;
@@ -410,6 +544,11 @@ function route() {
   state.view = view;
   state.params = new URLSearchParams(query ?? '');
   if (view === 'inbox' && state.params.get('job')) watchJob(Number(state.params.get('job')));
+  if (view === 'join' && state.params.get('code') && state.join?.code !== state.params.get('code')) loadInvite(state.params.get('code'));
+  if (view === 'people') {
+    state.inviteLink = null;
+    loadPeople();
+  }
   if (view === 'add' && state.params.get('q') && !state.query) {
     state.query = state.params.get('q');
     runSearch();
@@ -422,7 +561,8 @@ function route() {
 let coverRetries = 0;
 async function load() {
   try {
-    const { books } = await api('/api/books');
+    const [{ user }, { books }] = await Promise.all([api('/api/me'), api('/api/books')]);
+    state.me = user;
     state.books = books;
     state.loaded = true;
     state.loadError = null;
@@ -587,6 +727,59 @@ const actions = {
   reload() {
     state.loadError = null;
     load();
+  },
+  async signout() {
+    await api('/api/logout', { method: 'POST' });
+    state.me = null;
+    state.books = [];
+    state.loaded = false;
+    state.people = null;
+    passed.length = 0;
+    state.needSignIn = true;
+    location.hash = '#signin';
+    render();
+  },
+  async invite(_, el) {
+    el.disabled = true;
+    state.inviteLink = await api('/api/invites', { method: 'POST', body: {} });
+    render();
+  },
+  async resetlink(id) {
+    state.inviteLink = await api('/api/invites', { method: 'POST', body: { userId: id } });
+    render();
+    window.scrollTo({ top: 0, behavior: reduceMotion.matches ? 'auto' : 'smooth' });
+  },
+  async removeperson(id) {
+    const u = state.people?.find((x) => x.id === id);
+    if (!u || !confirm(`Remove ${u.name}?\n\nTheir account and all ${u.books} of their books will be deleted. This can't be undone.`)) return;
+    await api(`/api/users/${id}`, { method: 'DELETE' });
+    state.people = state.people.filter((x) => x.id !== id);
+    render();
+    toast(`Removed ${u.name}`);
+  },
+  async sharelink() {
+    const link = state.inviteLink;
+    if (!link) return;
+    try {
+      await navigator.share({
+        title: 'The Reading Room',
+        text: link.forName ? 'Use this link to choose a new password for The Reading Room:' : "Here's your invite to The Reading Room:",
+        url: link.url,
+      });
+    } catch {
+      // Closing the share sheet is fine.
+    }
+  },
+  async copylink() {
+    const link = state.inviteLink;
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link.url);
+      toast('Link copied');
+    } catch {
+      document.querySelector('.link-field')?.select();
+      toast('Select the link and copy it');
+    }
   },
 };
 
@@ -775,7 +968,12 @@ app.addEventListener('click', async (e) => {
 app.addEventListener('submit', (e) => {
   if (e.target.dataset.form === 'signin') {
     e.preventDefault();
-    signIn(new FormData(e.target).get('password'));
+    const data = new FormData(e.target);
+    signIn(String(data.get('name')).trim(), data.get('password'));
+  }
+  if (e.target.dataset.form === 'join') {
+    e.preventDefault();
+    join(e.target);
   }
 });
 

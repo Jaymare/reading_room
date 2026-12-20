@@ -1,11 +1,14 @@
 // The Reading Room — Worker code.
 // Serves a small JSON API for the app in public/, and receives screenshots shared from Android.
+// Several people can use one copy: each has an account (made from an invite link) and their own books.
 
 const USER_AGENT = 'TheReadingRoom/1.0 (personal reading list)';
 // inbox: found in a screenshot, waiting to be checked. tbr: on the pile. next: chosen to read next.
 // read: finished. archived: put away, off the pile but kept.
 const STATUSES = ['inbox', 'tbr', 'next', 'read', 'archived'];
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+// Screenshots each person can have read per day, so one person can't use up the shared Gemini allowance.
+const DEFAULT_DAILY_SCREENSHOTS = 25;
 
 // ---------------------------------------------------------------------------
 // Database
@@ -41,10 +44,32 @@ const SCHEMA = [
     error TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
   )`,
+  `CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    session_version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+  )`,
+  // Invite links (user_id empty) and password-reset links (user_id set). Each works once.
+  `CREATE TABLE IF NOT EXISTS invites (
+    code TEXT PRIMARY KEY,
+    user_id INTEGER,
+    created_by INTEGER,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+  )`,
 ];
 
 // Columns added after the first version. Adding one that already exists fails harmlessly.
-const ADDED_COLUMNS = [`ALTER TABLE books ADD COLUMN cover_checked_at TEXT`];
+const ADDED_COLUMNS = [
+  `ALTER TABLE books ADD COLUMN cover_checked_at TEXT`,
+  `ALTER TABLE books ADD COLUMN user_id INTEGER`,
+  `ALTER TABLE jobs ADD COLUMN user_id INTEGER`,
+];
+const AFTER_COLUMNS = [`CREATE INDEX IF NOT EXISTS books_user_status ON books (user_id, status)`];
 
 let schemaReady = null;
 function ensureSchema(env) {
@@ -58,6 +83,7 @@ function ensureSchema(env) {
           if (!/duplicate column/i.test(String(err.message))) throw err;
         }
       }
+      await env.DB.batch(AFTER_COLUMNS.map((sql) => env.DB.prepare(sql)));
     })().catch((err) => {
       schemaReady = null;
       throw err;
@@ -89,12 +115,12 @@ function toBook(row) {
   };
 }
 
-async function insertBook(env, book) {
-  // Don't add a second copy of a book that's already on the list (unless it was finished).
+async function insertBook(env, userId, book) {
+  // Don't add a second copy of a book that's already on this person's list (unless it was finished).
   const existing = await env.DB.prepare(
-    `SELECT * FROM books WHERE lower(title) = lower(?) AND status != 'read' LIMIT 1`
+    `SELECT * FROM books WHERE user_id = ? AND lower(title) = lower(?) AND status != 'read' LIMIT 1`
   )
-    .bind(book.title)
+    .bind(userId, book.title)
     .first();
   if (existing?.status === 'archived') {
     // Adding a book you'd put away brings it back rather than making a copy.
@@ -107,11 +133,12 @@ async function insertBook(env, book) {
   if (existing) return { book: toBook(existing), duplicate: true };
 
   const row = await env.DB.prepare(
-    `INSERT INTO books (title, author, year, pages, cover_url, description, first_sentence,
+    `INSERT INTO books (user_id, title, author, year, pages, cover_url, description, first_sentence,
        preview_url, ol_key, isbn, source, source_url, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`
   )
     .bind(
+      userId,
       book.title,
       book.author ?? null,
       book.year ?? null,
@@ -407,13 +434,13 @@ async function identifyBooks(env, file) {
 }
 
 // Read a screenshot, match each book to the catalogue, and add them to the inbox to confirm.
-async function addFromScreenshot(env, file, sourceUrl) {
+async function addFromScreenshot(env, userId, file, sourceUrl) {
   const found = await identifyBooks(env, file);
   // Look all the books up at once rather than one after another.
   const looked = await Promise.all(found.map(async (raw) => ({ raw, full: await enrich(env, await matchBook(raw.title, raw.author)) })));
   const added = [];
   for (const { raw, full } of looked) {
-    const { book, duplicate } = await insertBook(env, {
+    const { book, duplicate } = await insertBook(env, userId, {
       ...full,
       source: sourceUrl && /instagram\.com/i.test(sourceUrl) ? 'instagram' : 'screenshot',
       sourceUrl: sourceUrl ?? null,
@@ -442,26 +469,31 @@ function json(data, status = 200, headers = {}) {
   });
 }
 
+function nowIso(offsetMs = 0) {
+  return new Date(Date.now() + offsetMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
 // ---------------------------------------------------------------------------
-// Signing in
+// Accounts and signing in
 // ---------------------------------------------------------------------------
-// The app is protected by a password you set as the APP_PASSWORD secret. Signing in gives the
-// browser a cookie, valid for a year, signed with that password, so changing the password
-// signs every device out. Cloudflare Access also works: requests it lets through are allowed.
+// Each person signs in with a name and password. Passwords are stored only as PBKDF2 hashes.
+// Signing in gives the browser a cookie, valid for a year, signed with the APP_PASSWORD secret.
+// Changing APP_PASSWORD signs everyone out; resetting one person's password signs just them out.
+// The first person to sign in, using the APP_PASSWORD itself, becomes the admin and keeps any
+// books saved before accounts existed.
 
 const COOKIE = 'rr_session';
 const SESSION_SECONDS = 365 * 24 * 60 * 60;
+const INVITE_DAYS = 7;
+const PBKDF2_ITERATIONS = 100000; // the most Cloudflare Workers allow
+
+const enc = new TextEncoder();
+const toHex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+const fromHex = (hex) => new Uint8Array(hex.match(/../g).map((h) => parseInt(h, 16)));
 
 async function hmac(secret, message) {
-  const key = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
-  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
-  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return toHex(await crypto.subtle.sign('HMAC', key, enc.encode(message)));
 }
 
 function sameString(a, b) {
@@ -469,6 +501,27 @@ function sameString(a, b) {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
+}
+
+async function pbkdf2(password, salt, iterations) {
+  const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  return toHex(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, 256));
+}
+
+async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${toHex(salt)}$${await pbkdf2(password, salt, PBKDF2_ITERATIONS)}`;
+}
+
+async function checkPassword(password, stored) {
+  const [kind, iterations, salt, hash] = String(stored).split('$');
+  if (kind !== 'pbkdf2' || !salt || !hash) return false;
+  return sameString(await pbkdf2(password, fromHex(salt), Number(iterations)), hash);
+}
+
+function randomCode() {
+  const bytes = crypto.getRandomValues(new Uint8Array(18));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function readCookie(request, name) {
@@ -480,37 +533,129 @@ function readCookie(request, name) {
   return null;
 }
 
-// 'ok', 'signin' (a password is set but this browser isn't signed in) or 'unset' (nothing protects the app).
-async function authorized(request, env) {
-  if (env.ALLOW_NO_ACCESS === 'true') return 'ok';
-  if (request.headers.has('Cf-Access-Jwt-Assertion')) return 'ok';
-  if (!env.APP_PASSWORD) return 'unset';
-  const value = readCookie(request, COOKIE);
-  if (!value) return 'signin';
-  const [expires, sig] = value.split('.');
-  if (!expires || !sig || Number(expires) < Date.now() / 1000) return 'signin';
-  return sameString(sig, await hmac(env.APP_PASSWORD, `session:${expires}`)) ? 'ok' : 'signin';
+async function sessionCookie(env, user) {
+  const expires = Math.floor(Date.now() / 1000) + SESSION_SECONDS;
+  const payload = `${user.id}.${user.session_version}.${expires}`;
+  const value = `${payload}.${await hmac(env.APP_PASSWORD, `session:${payload}`)}`;
+  // SameSite=None so the cookie also comes along when Android hands a shared screenshot to the app.
+  return `${COOKIE}=${value}; Path=/; Max-Age=${SESSION_SECONDS}; HttpOnly; Secure; SameSite=None`;
 }
+
+const clearCookie = `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None`;
+
+function publicUser(u) {
+  return { id: u.id, name: u.name, isAdmin: Boolean(u.is_admin) };
+}
+
+// Returns { user } when signed in, or { state: 'signin' | 'unset' }.
+async function currentUser(request, env) {
+  if (env.ALLOW_NO_ACCESS === 'true') {
+    // Local testing only: act as the first admin, creating one if needed.
+    let user = await env.DB.prepare('SELECT * FROM users WHERE is_admin = 1 ORDER BY id LIMIT 1').first();
+    if (!user) {
+      user = await env.DB.prepare(
+        `INSERT INTO users (name, name_key, password_hash, is_admin) VALUES ('Tester', 'tester', 'none', 1) RETURNING *`
+      ).first();
+      await env.DB.prepare('UPDATE books SET user_id = ? WHERE user_id IS NULL').bind(user.id).run();
+    }
+    return { user };
+  }
+  if (!env.APP_PASSWORD) return { state: 'unset' };
+  const value = readCookie(request, COOKIE);
+  const parts = value?.split('.') ?? [];
+  if (parts.length !== 4) return { state: 'signin' };
+  const [id, version, expires, sig] = parts;
+  if (Number(expires) < Date.now() / 1000) return { state: 'signin' };
+  if (!sameString(sig, await hmac(env.APP_PASSWORD, `session:${id}.${version}.${expires}`))) return { state: 'signin' };
+  const user = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(Number(id)).first();
+  if (!user || String(user.session_version) !== version) return { state: 'signin' };
+  return { user };
+}
+
+const slow = () => new Promise((r) => setTimeout(r, 1000)); // slows down password guessing
 
 async function handleLogin(request, env) {
   if (!env.APP_PASSWORD) {
-    return json({ error: 'No password is set yet. Add an APP_PASSWORD secret in Cloudflare (README, step 4).' }, 503);
+    throw new HttpError(503, 'The app has no APP_PASSWORD secret yet, so it is switched off. See the README, step 4.');
   }
   const input = await request.json().catch(() => ({}));
-  const given = typeof input.password === 'string' ? input.password : '';
-  // Compare signatures rather than the passwords themselves, so the time taken gives nothing away.
-  const ok = sameString(await hmac(env.APP_PASSWORD, `pw:${given}`), await hmac(env.APP_PASSWORD, `pw:${env.APP_PASSWORD}`));
-  if (!ok) {
-    await new Promise((r) => setTimeout(r, 1000)); // slows down guessing
-    return json({ error: "That password isn't right." }, 401);
+  const name = typeof input.name === 'string' ? input.name.trim() : '';
+  const password = typeof input.password === 'string' ? input.password : '';
+  if (!name || !password) throw new HttpError(400, 'Enter your name and password.');
+
+  const { count } = await env.DB.prepare('SELECT COUNT(*) AS count FROM users').first();
+  if (count === 0) {
+    // Nobody has an account yet: the APP_PASSWORD sets up the first one, as the admin.
+    const ok = sameString(await hmac(env.APP_PASSWORD, `pw:${password}`), await hmac(env.APP_PASSWORD, `pw:${env.APP_PASSWORD}`));
+    if (!ok) {
+      await slow();
+      throw new HttpError(401, 'To set up the app, sign in with your name and the app password (APP_PASSWORD).');
+    }
+    const user = await env.DB.prepare(
+      `INSERT INTO users (name, name_key, password_hash, is_admin) VALUES (?, ?, ?, 1) RETURNING *`
+    )
+      .bind(name.slice(0, 40), name.slice(0, 40).toLowerCase(), await hashPassword(password))
+      .first();
+    // Books saved before there were accounts belong to the admin.
+    await env.DB.batch([
+      env.DB.prepare('UPDATE books SET user_id = ? WHERE user_id IS NULL').bind(user.id),
+      env.DB.prepare('UPDATE jobs SET user_id = ? WHERE user_id IS NULL').bind(user.id),
+    ]);
+    return json({ user: publicUser(user), created: true }, 200, { 'Set-Cookie': await sessionCookie(env, user) });
   }
-  const expires = Math.floor(Date.now() / 1000) + SESSION_SECONDS;
-  const value = `${expires}.${await hmac(env.APP_PASSWORD, `session:${expires}`)}`;
-  // SameSite=None so the cookie also comes along when Android hands a shared screenshot to the app.
-  return json({ ok: true }, 200, {
-    'Set-Cookie': `${COOKIE}=${value}; Path=/; Max-Age=${SESSION_SECONDS}; HttpOnly; Secure; SameSite=None`,
-  });
+
+  const user = await env.DB.prepare('SELECT * FROM users WHERE name_key = ?').bind(name.toLowerCase()).first();
+  if (!user || !(await checkPassword(password, user.password_hash))) {
+    await slow();
+    throw new HttpError(401, "That name and password don't match.");
+  }
+  return json({ user: publicUser(user) }, 200, { 'Set-Cookie': await sessionCookie(env, user) });
 }
+
+async function findInvite(env, code) {
+  if (!code || typeof code !== 'string') return null;
+  const invite = await env.DB.prepare(
+    `SELECT invites.*, users.name AS for_name FROM invites LEFT JOIN users ON users.id = invites.user_id WHERE code = ?`
+  )
+    .bind(code)
+    .first();
+  if (!invite || invite.used_at || invite.expires_at < nowIso()) return null;
+  if (invite.user_id && !invite.for_name) return null; // reset link for someone since removed
+  return invite;
+}
+
+async function handleJoin(request, env) {
+  if (!env.APP_PASSWORD) throw new HttpError(503, 'The app is switched off.');
+  const input = await request.json().catch(() => ({}));
+  const invite = await findInvite(env, input.code);
+  if (!invite) throw new HttpError(410, 'This link has expired or has already been used. Ask for a new one.');
+  const password = typeof input.password === 'string' ? input.password : '';
+  if (password.length < 8) throw new HttpError(400, 'Choose a password of at least 8 characters.');
+
+  let user;
+  if (invite.user_id) {
+    // A password reset: new password, and every device signed in as this person is signed out.
+    user = await env.DB.prepare(
+      'UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ? RETURNING *'
+    )
+      .bind(await hashPassword(password), invite.user_id)
+      .first();
+  } else {
+    const name = typeof input.name === 'string' ? input.name.trim().slice(0, 40) : '';
+    if (!name) throw new HttpError(400, 'Enter your name.');
+    const taken = await env.DB.prepare('SELECT 1 FROM users WHERE name_key = ?').bind(name.toLowerCase()).first();
+    if (taken) throw new HttpError(409, 'Someone already uses that name. Try another, such as adding an initial.');
+    user = await env.DB.prepare('INSERT INTO users (name, name_key, password_hash) VALUES (?, ?, ?) RETURNING *')
+      .bind(name, name.toLowerCase(), await hashPassword(password))
+      .first();
+  }
+  await env.DB.prepare('UPDATE invites SET used_at = ? WHERE code = ?').bind(nowIso(), invite.code).run();
+  return json({ user: publicUser(user) }, 200, { 'Set-Cookie': await sessionCookie(env, user) });
+}
+
+// ---------------------------------------------------------------------------
+// Screenshots
+// ---------------------------------------------------------------------------
 
 function firstUrl(text) {
   return text?.match(/https?:\/\/\S+/)?.[0] ?? null;
@@ -518,11 +663,18 @@ function firstUrl(text) {
 
 // Reading a screenshot takes a while (Gemini, then a lookup per book). Android keeps the app on
 // its splash screen until the share is answered, so answer at once and do the work afterwards.
-async function startScreenshotJob(env, ctx, file, sourceUrl) {
-  const job = await env.DB.prepare(`INSERT INTO jobs (status) VALUES ('working') RETURNING id`).first();
+async function startScreenshotJob(env, ctx, userId, file, sourceUrl) {
+  const limit = Number(env.DAILY_SCREENSHOT_LIMIT) || DEFAULT_DAILY_SCREENSHOTS;
+  const { count } = await env.DB.prepare('SELECT COUNT(*) AS count FROM jobs WHERE user_id = ? AND created_at > ?')
+    .bind(userId, nowIso(-24 * 60 * 60 * 1000))
+    .first();
+  if (count >= limit) {
+    throw new HttpError(429, `That's ${limit} screenshots in the last day, the most allowed. Try again tomorrow, or add books by searching.`);
+  }
+  const job = await env.DB.prepare(`INSERT INTO jobs (status, user_id) VALUES ('working', ?) RETURNING id`).bind(userId).first();
   const work = (async () => {
     try {
-      const added = await addFromScreenshot(env, file, sourceUrl);
+      const added = await addFromScreenshot(env, userId, file, sourceUrl);
       await env.DB.prepare(`UPDATE jobs SET status = 'done', found = ?, duplicates = ? WHERE id = ?`)
         .bind(added.length, added.filter((b) => b.duplicate).length, job.id)
         .run();
@@ -537,18 +689,21 @@ async function startScreenshotJob(env, ctx, file, sourceUrl) {
   return job.id;
 }
 
-async function handleShare(request, env, ctx) {
+async function handleShare(request, env, ctx, user) {
   const form = await request.formData();
   const image = form.get('image');
   const text = [form.get('title'), form.get('text'), form.get('url')].filter(Boolean).join(' ');
   const link = firstUrl(text);
+  const fail = (message) => Response.redirect(new URL(`/#inbox?error=${encodeURIComponent(message)}`, request.url), 303);
 
   if (image && typeof image !== 'string' && image.size > 0) {
-    if (image.size > MAX_IMAGE_BYTES) {
-      return Response.redirect(new URL(`/#inbox?error=${encodeURIComponent('That image is too large (15 MB is the limit).')}`, request.url), 303);
+    if (image.size > MAX_IMAGE_BYTES) return fail('That image is too large (15 MB is the limit).');
+    try {
+      const id = await startScreenshotJob(env, ctx, user.id, image, link);
+      return Response.redirect(new URL(`/#inbox?job=${id}`, request.url), 303);
+    } catch (err) {
+      return fail(err instanceof HttpError ? err.message : 'Something went wrong reading that screenshot.');
     }
-    const id = await startScreenshotJob(env, ctx, image, link);
-    return Response.redirect(new URL(`/#inbox?job=${id}`, request.url), 303);
   }
 
   // A shared link (Instagram shares a post's link, not its caption): open the add screen,
@@ -560,15 +715,22 @@ async function handleShare(request, env, ctx) {
   return Response.redirect(new URL(`/#add?${params}`, request.url), 303);
 }
 
-async function handleApi(request, env, url, ctx) {
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
+
+async function handleApi(request, env, url, ctx, user) {
   const { pathname } = url;
   const method = request.method;
+  const uid = user.id;
+
+  if (pathname === '/api/me' && method === 'GET') return json({ user: publicUser(user) });
 
   if (pathname === '/api/books' && method === 'GET') {
     const status = url.searchParams.get('status');
     const stmt = status
-      ? env.DB.prepare('SELECT * FROM books WHERE status = ? ORDER BY added_at DESC, id DESC').bind(status)
-      : env.DB.prepare('SELECT * FROM books ORDER BY added_at DESC, id DESC');
+      ? env.DB.prepare('SELECT * FROM books WHERE user_id = ? AND status = ? ORDER BY added_at DESC, id DESC').bind(uid, status)
+      : env.DB.prepare('SELECT * FROM books WHERE user_id = ? ORDER BY added_at DESC, id DESC').bind(uid);
     const { results } = await stmt.all();
     // Quietly look for any missing covers after answering; they show up on the next load.
     if (ctx && results.some((r) => !r.cover_url)) {
@@ -592,15 +754,17 @@ async function handleApi(request, env, url, ctx) {
       sourceUrl: typeof input.sourceUrl === 'string' && /^https?:\/\//.test(input.sourceUrl) ? input.sourceUrl : null,
       status: input.status,
     };
-    const result = await insertBook(env, await enrich(env, book));
+    const result = await insertBook(env, uid, await enrich(env, book));
     return json(result, result.duplicate ? 200 : 201);
   }
 
   const one = pathname.match(/^\/api\/books\/(\d+)$/);
   if (one && method === 'PATCH') {
     const id = Number(one[1]);
+    const mine = await env.DB.prepare('SELECT id FROM books WHERE id = ? AND user_id = ?').bind(id, uid).first();
+    if (!mine) throw new HttpError(404, 'That book is no longer on the list.');
     const input = (await request.json().catch(() => null)) ?? {};
-    const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const now = nowIso();
     if (input.skip) {
       await env.DB.prepare('UPDATE books SET skipped_at = ? WHERE id = ?').bind(now, id).run();
     }
@@ -619,12 +783,11 @@ async function handleApi(request, env, url, ctx) {
         .run();
     }
     const row = await env.DB.prepare('SELECT * FROM books WHERE id = ?').bind(id).first();
-    if (!row) throw new HttpError(404, 'That book is no longer on the list.');
     return json({ book: toBook(row) });
   }
 
   if (one && method === 'DELETE') {
-    await env.DB.prepare('DELETE FROM books WHERE id = ?').bind(Number(one[1])).run();
+    await env.DB.prepare('DELETE FROM books WHERE id = ? AND user_id = ?').bind(Number(one[1]), uid).run();
     return json({ ok: true });
   }
 
@@ -639,18 +802,62 @@ async function handleApi(request, env, url, ctx) {
     const image = form.get('image');
     if (!image || typeof image === 'string') throw new HttpError(400, 'No image was sent.');
     if (image.size > MAX_IMAGE_BYTES) throw new HttpError(413, 'That image is too large (15 MB is the limit).');
-    return json({ job: await startScreenshotJob(env, ctx, image, null) }, 202);
+    return json({ job: await startScreenshotJob(env, ctx, uid, image, null) }, 202);
   }
 
   const job = pathname.match(/^\/api\/jobs\/(\d+)$/);
   if (job && method === 'GET') {
-    const row = await env.DB.prepare('SELECT * FROM jobs WHERE id = ?').bind(Number(job[1])).first();
+    const row = await env.DB.prepare('SELECT * FROM jobs WHERE id = ? AND user_id = ?').bind(Number(job[1]), uid).first();
     if (!row) throw new HttpError(404, 'Unknown job.');
     const ageSeconds = Math.round((Date.now() - Date.parse(row.created_at)) / 1000);
     // Background work is cut off if it runs too long; report that rather than wait forever.
     const status = row.status === 'working' && ageSeconds > 90 ? 'failed' : row.status;
     const error = status === 'failed' && !row.error ? 'Reading that screenshot took too long. Try again.' : row.error;
     return json({ status, found: row.found, duplicates: row.duplicates, error, ageSeconds });
+  }
+
+  // --- People (admin only) ---
+  if (pathname.startsWith('/api/users') || pathname === '/api/invites') {
+    if (!user.is_admin) throw new HttpError(403, 'Only the admin can manage people.');
+  }
+
+  if (pathname === '/api/users' && method === 'GET') {
+    const { results } = await env.DB.prepare(
+      `SELECT users.id, users.name, users.is_admin, users.created_at, COUNT(books.id) AS books
+       FROM users LEFT JOIN books ON books.user_id = users.id
+       GROUP BY users.id ORDER BY users.is_admin DESC, users.name COLLATE NOCASE`
+    ).all();
+    return json({
+      users: results.map((u) => ({ id: u.id, name: u.name, isAdmin: Boolean(u.is_admin), joinedAt: u.created_at, books: u.books })),
+    });
+  }
+
+  if (pathname === '/api/invites' && method === 'POST') {
+    const input = (await request.json().catch(() => null)) ?? {};
+    let forUser = null;
+    if (input.userId) {
+      forUser = await env.DB.prepare('SELECT id, name FROM users WHERE id = ?').bind(Number(input.userId)).first();
+      if (!forUser) throw new HttpError(404, 'That person no longer has an account.');
+    }
+    const code = randomCode();
+    const expiresAt = nowIso(INVITE_DAYS * 24 * 60 * 60 * 1000);
+    await env.DB.prepare('INSERT INTO invites (code, user_id, created_by, expires_at) VALUES (?, ?, ?, ?)')
+      .bind(code, forUser?.id ?? null, uid, expiresAt)
+      .run();
+    return json({ url: new URL(`/#join?code=${code}`, request.url).toString(), expiresAt, forName: forUser?.name ?? null }, 201);
+  }
+
+  const someone = pathname.match(/^\/api\/users\/(\d+)$/);
+  if (someone && method === 'DELETE') {
+    const id = Number(someone[1]);
+    if (id === uid) throw new HttpError(400, "You can't remove your own account.");
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM books WHERE user_id = ?').bind(id),
+      env.DB.prepare('DELETE FROM jobs WHERE user_id = ?').bind(id),
+      env.DB.prepare('DELETE FROM invites WHERE user_id = ?').bind(id),
+      env.DB.prepare('DELETE FROM users WHERE id = ?').bind(id),
+    ]);
+    return json({ ok: true });
   }
 
   throw new HttpError(404, 'Not found.');
@@ -670,25 +877,31 @@ export default {
       return json({ error: 'Requests must come from the app.' }, 403);
     }
 
-    if (url.pathname === '/api/login' && request.method === 'POST') return handleLogin(request, env);
-    if (url.pathname === '/api/logout' && request.method === 'POST') {
-      return json({ ok: true }, 200, { 'Set-Cookie': `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None` });
-    }
-
-    const auth = await authorized(request, env);
-    if (auth !== 'ok') {
-      if (isShare) return Response.redirect(new URL('/#signin', request.url), 303);
-      const error =
-        auth === 'unset'
-          ? 'No password is set, so the app is switched off. Add an APP_PASSWORD secret in Cloudflare (README, step 4).'
-          : 'Please sign in.';
-      return json({ error, signIn: auth === 'signin' }, auth === 'unset' ? 503 : 401);
-    }
-
     try {
       await ensureSchema(env);
-      if (isShare) return await handleShare(request, env, ctx);
-      return await handleApi(request, env, url, ctx);
+
+      // Open to anyone: signing in, out, and joining from an invite link.
+      if (url.pathname === '/api/login' && request.method === 'POST') return await handleLogin(request, env);
+      if (url.pathname === '/api/logout' && request.method === 'POST') return json({ ok: true }, 200, { 'Set-Cookie': clearCookie });
+      if (url.pathname === '/api/join' && request.method === 'POST') return await handleJoin(request, env);
+      const inviteCheck = url.pathname.match(/^\/api\/invites\/([A-Za-z0-9_-]+)$/);
+      if (inviteCheck && request.method === 'GET') {
+        const invite = await findInvite(env, inviteCheck[1]);
+        return json({ valid: Boolean(invite), reset: Boolean(invite?.user_id), name: invite?.for_name ?? null });
+      }
+
+      const { user, state } = await currentUser(request, env);
+      if (!user) {
+        if (isShare) return Response.redirect(new URL('/#signin', request.url), 303);
+        const error =
+          state === 'unset'
+            ? 'The app has no APP_PASSWORD secret yet, so it is switched off. See the README, step 4.'
+            : 'Please sign in.';
+        return json({ error, signIn: state === 'signin' }, state === 'unset' ? 503 : 401);
+      }
+
+      if (isShare) return await handleShare(request, env, ctx, user);
+      return await handleApi(request, env, url, ctx, user);
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
       if (status === 500) console.error(err);

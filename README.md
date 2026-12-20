@@ -1,12 +1,13 @@
 # The Reading Room
 
-A small personal app for saving books you see on Instagram and choosing what to read next.
+A small app for saving books you see on Instagram and choosing what to read next. One copy can be shared with friends: everyone has their own account and their own private list.
 
 - **Share a screenshot** of an Instagram post to the app from your Android share sheet. Gemini reads the covers and captions and finds every book in it. Each book lands in **Shared** for you to keep or discard.
 - **Share a post's link** and the app opens **Add** with the link saved, so you can type the title.
 - **Search** by title or author to add a book by hand.
 - **Choose** shows your pile one cover at a time. Tap **Read next** to pick it. Swipe left to pass and send it to the back; swipe right to bring back the book you just passed. Tap the cover to open the jacket: blurb, opening line and a preview link when there is one.
 - **Shelf** lists what's up next, what's on the pile, what you've read and what you've put away. **Put away** takes a book off the pile but keeps it (with Undo); **Delete** removes it for good. Both are also at the bottom of the opened jacket.
+- **People** (for the admin, linked from the bottom of the Shelf) is where you invite friends, send someone a password-reset link, or remove someone.
 
 It's one Cloudflare Worker. `public/` is the app (plain HTML, CSS and JavaScript, no build step). `src/index.js` is the small server: it stores books in a Cloudflare D1 database, looks books up in Open Library and Google Books, and sends screenshots to Gemini. Book data comes from Open Library (search, covers, first lines) and Google Books (blurbs, previews); neither needs a key.
 
@@ -45,20 +46,29 @@ To use a different Gemini model, change `GEMINI_MODEL` in `wrangler.jsonc`.
 
 Books already saved without a cover are looked up again automatically in the background, a few each time the app opens.
 
-### 4. Set your password (important)
+### 4. Set the app password and make yourself the admin (important)
 
-Until a password is set, the app's server refuses every request, so nobody else can use your list or your Gemini key.
+Until `APP_PASSWORD` is set, the app's server refuses every request.
 
 1. In the Worker → **Settings → Variables and Secrets → Add**.
-2. Type **Secret**, name `APP_PASSWORD`, value a password of your choice. Make it long (a short phrase is good): it's the only thing guarding the app. Save.
+2. Type **Secret**, name `APP_PASSWORD`, value a long password (a short phrase is good). Save.
+3. Open the app and sign in with **your name** and that password. The first person to do this becomes the admin, and any books saved before accounts existed become theirs. From then on, that name and password are your own sign-in.
 
-The app asks for it once on each device and then keeps you signed in for a year. Changing `APP_PASSWORD` signs every device out.
+`APP_PASSWORD` also signs everyone's sign-in cookies, so changing it signs every device out. Nobody else ever needs to know it.
 
-*Alternative:* if you'd rather use Cloudflare Access (emailed sign-in codes), enable it for **workers.dev** and **Preview URLs** under the Worker's **Settings → Domains & Routes**, with a policy allowing only your email. Requests Access lets through are allowed without the password. Access needs Cloudflare Zero Trust, which asks for a payment method even on its free plan.
+### Inviting friends
+
+1. On the **Shelf**, scroll to the bottom and tap **People**, then **Invite a friend**.
+2. Share or copy the link and send it to them. Each link works once and lasts a week.
+3. They open it in Chrome on their phone, choose a name and password, and they're in, with their own empty pile. They can install it and share screenshots to it just like you.
+
+If a friend forgets their password, tap **Password reset link** next to their name and send them that link instead. **Remove** deletes their account and all their books.
+
+Everyone's screenshots are read with your Gemini key, so each person can have up to 25 read a day. To change that, add a variable named `DAILY_SCREENSHOT_LIMIT` in the Worker's settings.
 
 ### 5. Install it on your phone
 
-1. Open your `reading-room.<your-subdomain>.workers.dev` address in Chrome on Android and sign in with your password.
+1. Open your `reading-room.<your-subdomain>.workers.dev` address in Chrome on Android and sign in with your name and password.
 2. Chrome menu → **Add to Home screen** → **Install**.
 3. Now **The Reading Room** appears in the share sheet. In Instagram, take a screenshot, tap **Share** on the preview and choose it.
 
@@ -66,11 +76,11 @@ The app asks for it once on each device and then keeps you signed in for a year.
 
 ```sh
 npm install
-cp .dev.vars.example .dev.vars   # then put your Gemini key and a password in .dev.vars
+cp .dev.vars.example .dev.vars   # then put your Gemini key and an app password in .dev.vars
 npm run dev
 ```
 
-Open http://localhost:8787. Locally the database is a file under `.wrangler/`, separate from the live one.
+Open http://localhost:8787 and sign in with any name and the `APP_PASSWORD` from `.dev.vars`. Locally the database is a file under `.wrangler/`, separate from the live one.
 
 ## Notes
 
