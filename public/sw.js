@@ -1,6 +1,6 @@
 // Keeps the app's own files on the phone so it opens quickly and works without signal.
 // Book data always comes fresh from the server. Bump VERSION when the app's files change.
-const VERSION = 'reading-room-v7';
+const VERSION = 'reading-room-v9';
 const SHELL = ['/', '/index.html', '/app.js', '/styles.css', '/manifest.webmanifest', '/icons/icon-192.png'];
 
 self.addEventListener('install', (event) => {

@@ -604,6 +604,12 @@ async function handleApi(request, env, url, ctx) {
     if (input.skip) {
       await env.DB.prepare('UPDATE books SET skipped_at = ? WHERE id = ?').bind(now, id).run();
     }
+    // Undoing a pass puts back the time it was last passed over (or none).
+    if ('skippedAt' in input && !input.skip) {
+      const value = input.skippedAt === null ? null : String(input.skippedAt);
+      if (value !== null && Number.isNaN(Date.parse(value))) throw new HttpError(400, 'Bad date.');
+      await env.DB.prepare('UPDATE books SET skipped_at = ? WHERE id = ?').bind(value, id).run();
+    }
     if (input.status) {
       if (!STATUSES.includes(input.status)) throw new HttpError(400, 'Unknown status.');
       await env.DB.prepare(

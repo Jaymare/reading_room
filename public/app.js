@@ -60,15 +60,6 @@ function shortDate(iso) {
   return `${ordinal(d.getDate())} ${MONTHS[d.getMonth()]}, ${d.getFullYear()}`;
 }
 
-function sourceLabel(b) {
-  switch (b.source) {
-    case 'instagram': return 'via Instagram';
-    case 'screenshot': return 'from a screenshot';
-    case 'search': return 'typed in';
-    default: return b.source ? `via ${b.source}` : '';
-  }
-}
-
 function joinDots(parts) {
   return parts.filter(Boolean).join('  ·  ');
 }
@@ -204,13 +195,13 @@ function viewChoose() {
         <button type="button" class="top-card cover-btn" id="top-card" aria-label="Open ${esc(b.title)} to read the jacket">
           ${cover(b, 'top-card-cover')}
           <span class="swipe-hint left" aria-hidden="true">Not now</span>
-          <span class="swipe-hint right" aria-hidden="true">Read next</span>
+          <span class="swipe-hint right" aria-hidden="true">Back</span>
         </button>
       </div>
       <div class="details">
         <div class="title">${esc(b.title)}</div>
         ${b.author ? `<div class="author">${esc(b.author)}</div>` : ''}
-        <div class="meta">${esc(joinDots([`Added ${shortDate(b.addedAt)}`, sourceLabel(b), b.pages && `${b.pages} pp`]))}</div>
+        <div class="meta">${esc(joinDots([`Added ${shortDate(b.addedAt)}`, b.pages && `${b.pages} pp`]))}</div>
       </div>`;
 
   return `${masthead('What to read next')}
@@ -276,7 +267,7 @@ function viewInbox() {
           b,
           `<button class="btn small primary" data-action="keep" data-id="${b.id}">Keep</button>
            <button class="btn small" data-action="discard" data-id="${b.id}">Discard</button>`,
-          esc(joinDots([b.year, sourceLabel(b), `${shortDate(b.addedAt)}`]))
+          esc(joinDots([b.year, `Added ${shortDate(b.addedAt)}`]))
         )).join('')}
       </ul></div>`
     : state.busy
@@ -338,7 +329,7 @@ function viewShelf() {
     ${section('On the pile', tbr,
       (b) => `<button class="btn small" data-action="archive" data-id="${b.id}">Put away</button>
               <button class="btn small" data-action="remove" data-id="${b.id}">Delete</button>`,
-      (b) => esc(joinDots([`Added ${shortDate(b.addedAt)}`, sourceLabel(b)])))}
+      (b) => esc(joinDots([`Added ${shortDate(b.addedAt)}`])))}
     ${section('Read', read,
       (b) => `<button class="btn small" data-action="remove" data-id="${b.id}">Delete</button>`,
       (b) => esc(b.finishedAt ? `Finished ${shortDate(b.finishedAt)}` : ''))}
@@ -472,15 +463,38 @@ async function patch(id, body) {
   return book;
 }
 
+// Books passed over in this visit, most recent last, so swiping right can bring them back.
+const passed = [];
+
 const actions = {
   async skip() {
     const b = pile()[0];
     if (!b) return;
     state.open = false;
     state.expanded = false;
+    passed.push({ id: b.id, prev: b.skippedAt ?? null });
     b.skippedAt = new Date().toISOString(); // move it to the back straight away
     render();
     await patch(b.id, { skip: true });
+  },
+  // Bring back the book passed over most recently, putting it where it was in the pile.
+  async back() {
+    let entry;
+    let b;
+    while ((entry = passed.pop())) {
+      b = state.books.find((x) => x.id === entry.id && x.status === 'tbr');
+      if (b) break;
+    }
+    if (!b) {
+      toast("You're at the first book");
+      return false;
+    }
+    state.open = false;
+    state.expanded = false;
+    b.skippedAt = entry.prev;
+    render();
+    await patch(b.id, { skippedAt: entry.prev });
+    return true;
   },
   async choose() {
     const b = pile()[0];
@@ -709,9 +723,13 @@ function attachSwipe() {
     card.classList.remove('dragging');
     if (!moved) return;
     suppressClick = true;
-    if (Math.abs(dx) > 110) {
+    const canGoBack = passed.some((p) => state.books.find((x) => x.id === p.id && x.status === 'tbr'));
+    if (dx > 110 && !canGoBack) {
+      toast("You're at the first book");
+    }
+    if (dx < -110 || (dx > 110 && canGoBack)) {
       const dir = dx > 0 ? 1 : -1;
-      const go = () => (dir > 0 ? actions.choose() : actions.skip()).catch((err) => toast(err.message));
+      const go = () => (dir > 0 ? actions.back() : actions.skip()).catch((err) => toast(err.message));
       if (reduceMotion.matches) return go();
       card.classList.add('leave');
       card.style.transform = `translateX(${dir * 480}px) rotate(${dir * 24}deg)`;
@@ -780,7 +798,7 @@ document.addEventListener('error', (e) => {
 document.addEventListener('keydown', (e) => {
   if (state.view !== 'choose' || e.target.matches('input, textarea')) return;
   if (e.key === 'ArrowLeft') actions.skip().catch((err) => toast(err.message));
-  if (e.key === 'ArrowRight') actions.choose().catch((err) => toast(err.message));
+  if (e.key === 'ArrowRight') actions.back().catch((err) => toast(err.message));
   if (e.key === 'Escape' && state.open) actions.close();
 });
 
