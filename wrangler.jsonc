@@ -1,0 +1,27 @@
+{
+  // The Reading Room: one Cloudflare Worker serves the app (public/) and its small API (src/index.js).
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "reading-room",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    // These paths go to the Worker code first; everything else is served as a static file.
+    "run_worker_first": ["/api/*", "/share-target"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "reading-room",
+      // Replace with the ID Cloudflare shows after you create the database (see README, step 2).
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+    }
+  ],
+  "vars": {
+    // The Gemini model that reads screenshots. Change it here if Google retires this one.
+    "GEMINI_MODEL": "gemini-3.6-flash"
+  },
+  "observability": { "enabled": true }
+}

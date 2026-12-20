@@ -1,0 +1,644 @@
+// The Reading Room — the app in the browser. No build step: plain JavaScript modules.
+
+const app = document.getElementById('app');
+const toastEl = document.getElementById('toast');
+const CLOTHS = ['#6E2A2A', '#2C3A52', '#2F4A3A', '#5A4632', '#4A3350', '#3D4F4F'];
+const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+const state = {
+  books: [],
+  loaded: false,
+  loadError: null,
+  view: 'choose',
+  params: new URLSearchParams(),
+  open: false,
+  expanded: false,
+  busy: false,
+  query: '',
+  results: [],
+  searching: false,
+};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function esc(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function clothColor(title) {
+  let h = 0;
+  for (const ch of String(title)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return CLOTHS[h % CLOTHS.length];
+}
+
+function hoursFor(pages) {
+  if (!pages) return null;
+  const h = Math.max(1, Math.round(pages / 40));
+  return `about ${h} hour${h === 1 ? '' : 's'}`;
+}
+
+function shortDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+}
+
+function sourceLabel(b) {
+  switch (b.source) {
+    case 'instagram': return 'via Instagram';
+    case 'screenshot': return 'from a screenshot';
+    case 'search': return 'typed in';
+    default: return b.source ? `via ${b.source}` : '';
+  }
+}
+
+function joinDots(parts) {
+  return parts.filter(Boolean).join('  ·  ');
+}
+
+async function api(path, { method = 'GET', body } = {}) {
+  const opts = { method, credentials: 'same-origin', headers: {} };
+  if (body instanceof FormData) opts.body = body;
+  else if (body !== undefined) {
+    opts.body = JSON.stringify(body);
+    opts.headers['Content-Type'] = 'application/json';
+  }
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Something went wrong (${res.status}).`);
+  return data;
+}
+
+let toastTimer;
+function toast(message) {
+  toastEl.textContent = message;
+  toastEl.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (toastEl.hidden = true), 3200);
+}
+
+function byStatus(status) {
+  return state.books.filter((b) => b.status === status);
+}
+
+// The pile to choose from: books never passed over come first (newest first),
+// then the ones you said "not now" to, longest ago first.
+function pile() {
+  return byStatus('tbr').sort((a, b) => {
+    if (!a.skippedAt !== !b.skippedAt) return a.skippedAt ? 1 : -1;
+    if (a.skippedAt) return a.skippedAt.localeCompare(b.skippedAt);
+    return b.addedAt.localeCompare(a.addedAt) || b.id - a.id;
+  });
+}
+
+function updateBook(updated) {
+  const i = state.books.findIndex((b) => b.id === updated.id);
+  if (i >= 0) state.books[i] = updated;
+  else state.books.unshift(updated);
+}
+
+// ---------------------------------------------------------------------------
+// Pieces
+// ---------------------------------------------------------------------------
+
+function cover(b, cls = '') {
+  const img = b.coverUrl ? `<img src="${esc(b.coverUrl)}" alt="" loading="lazy" decoding="async">` : '';
+  return `<div class="cover ${cls}" style="--cloth:${clothColor(b.title)}">
+    <div class="cloth">
+      <div class="top"><span class="rule"></span><span class="ctitle">${esc(b.title)}</span><span class="rule"></span></div>
+      <span class="cauthor">${esc(b.author ?? '')}</span>
+    </div>${img}
+  </div>`;
+}
+
+function masthead(title, kicker = 'The Reading Room') {
+  return `<header class="masthead">
+    <div class="kicker">${esc(kicker)}</div>
+    <h1>${esc(title)}</h1>
+    <div class="double-rule" aria-hidden="true"></div>
+  </header>`;
+}
+
+function row(b, actions = '', note = '') {
+  return `<li class="row">
+    ${cover(b, 'thumb')}
+    <div class="row-text">
+      <div class="row-title">${esc(b.title)}</div>
+      ${b.author ? `<div class="row-author">${esc(b.author)}</div>` : ''}
+      ${note ? `<div class="row-note">${note}</div>` : ''}
+    </div>
+    <div class="row-actions">${actions}</div>
+  </li>`;
+}
+
+function screenshotButton(label = 'Add from a screenshot') {
+  if (state.busy) {
+    return `<button class="btn wide" disabled><span class="spinner" aria-hidden="true"></span> Reading your screenshot…</button>`;
+  }
+  return `<label class="btn wide file-btn">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-8 8"/></svg>
+    ${esc(label)}<input type="file" accept="image/*" data-action="upload">
+  </label>`;
+}
+
+// ---------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------
+
+function viewChoose() {
+  const books = pile();
+  if (!books.length) {
+    return `${masthead('What to read next')}
+      <div class="empty">
+        <p>Your pile is empty. Add a book, or share a screenshot from Instagram to this app.</p>
+        <a class="btn primary" href="#add">Add a book</a>
+      </div>`;
+  }
+  const b = books[0];
+  const next = books[1];
+  const upNext = byStatus('next')[0];
+
+  const body = state.open
+    ? jacket(b)
+    : `<div class="deck">
+        ${next ? cover(next, 'behind') : ''}
+        <button type="button" class="top-card cover-btn" id="top-card" aria-label="Open ${esc(b.title)} to read the jacket">
+          ${cover(b, 'top-card-cover')}
+          <span class="swipe-hint left" aria-hidden="true">Not now</span>
+          <span class="swipe-hint right" aria-hidden="true">Read next</span>
+        </button>
+      </div>
+      <div class="details">
+        <div class="title">${esc(b.title)}</div>
+        ${b.author ? `<div class="author">${esc(b.author)}</div>` : ''}
+        <div class="meta">${esc(joinDots([`Added ${shortDate(b.addedAt)}`, sourceLabel(b), b.pages && `${b.pages} pp`]))}</div>
+      </div>`;
+
+  return `${masthead('What to read next')}
+    ${body}
+    <div class="actions">
+      <button type="button" class="btn" data-action="skip">Not now</button>
+      <button type="button" class="btn primary" data-action="choose">Read next</button>
+    </div>
+    <p class="footnote">${upNext ? `Up next: <em>${esc(upNext.title)}</em>  ·  ` : ''}${books.length} on your pile${state.open ? '' : '  ·  tap the cover to open it'}</p>
+    <div class="fleuron" aria-hidden="true">❦</div>`;
+}
+
+function jacket(b) {
+  const long = (b.description ?? '').length > 520;
+  return `<article class="jacket">
+    <div class="jacket-head">
+      <button type="button" class="mini" data-action="close" aria-label="Close the jacket and show the cover">${cover(b, 'mini-cover')}</button>
+      <div>
+        <div class="title">${esc(b.title)}</div>
+        ${b.author ? `<div class="author">${esc(b.author)}</div>` : ''}
+        <div class="meta">${esc(joinDots([b.year, b.pages && `${b.pages} pp`, hoursFor(b.pages)]))}</div>
+      </div>
+    </div>
+    <div class="thin-double" aria-hidden="true"></div>
+    ${b.description ? `<section>
+      <div class="label">From the jacket</div>
+      <p class="blurb ${long && !state.expanded ? 'clamped' : ''}">${esc(b.description)}</p>
+      ${long ? `<button type="button" class="more" data-action="expand">${state.expanded ? 'Show less' : 'Read more'}</button>` : ''}
+    </section>` : ''}
+    ${b.firstSentence ? `<section>
+      <div class="label">It begins</div>
+      <p class="opening">“${esc(b.firstSentence.replace(/^["“]|["”]$/g, ''))}”</p>
+    </section>` : ''}
+    ${!b.description && !b.firstSentence ? `<p class="meta">No blurb found for this one yet.</p>` : ''}
+    <div class="jacket-links">
+      <span>
+        ${b.previewUrl ? `<a href="${esc(b.previewUrl)}" target="_blank" rel="noopener">Read a preview</a>` : ''}
+        ${b.previewUrl && b.sourceUrl ? '  ·  ' : ''}
+        ${b.sourceUrl ? `<a href="${esc(b.sourceUrl)}" target="_blank" rel="noopener">See the post</a>` : ''}
+      </span>
+      <button type="button" class="link-btn" data-action="close">Back to cover</button>
+    </div>
+  </article>`;
+}
+
+function viewInbox() {
+  const items = byStatus('inbox');
+  const found = state.params.get('found');
+  const error = state.params.get('error');
+  let note = '';
+  if (error) note = `<div class="note error" role="alert">${esc(error)}</div>`;
+  else if (found === '0') note = `<div class="note">No books could be read from that screenshot. Try one where the cover or title is clearer, or add it by searching.</div>`;
+
+  const list = items.length
+    ? `<div class="section"><h2>Check these</h2><ul class="rows">
+        ${items.map((b) => row(
+          b,
+          `<button class="btn small primary" data-action="keep" data-id="${b.id}">Keep</button>
+           <button class="btn small" data-action="wrong" data-id="${b.id}">Not this one</button>`,
+          esc(joinDots([b.year, sourceLabel(b), `${shortDate(b.addedAt)}`]))
+        )).join('')}
+      </ul></div>`
+    : `<div class="empty"><p>Nothing waiting. Share a screenshot from Instagram to The Reading Room, and the books in it will appear here for you to check.</p></div>`;
+
+  return `${masthead('Just shared')}${note}${screenshotButton()}${list}`;
+}
+
+function viewAdd() {
+  const src = state.params.get('src');
+  const fromInstagram = src && /instagram\.com/i.test(src);
+  const note = src
+    ? `<div class="note">${fromInstagram ? 'Shared from Instagram.' : 'Shared link.'} Instagram doesn't pass on the caption, so type the book's title below. The post will be saved with it. <a href="${esc(src)}" target="_blank" rel="noopener">Open the post</a></div>`
+    : '';
+  return `${masthead('Add a book')}
+    ${note}
+    <div class="search" role="search">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>
+      <input id="q" type="search" placeholder="Title or author" autocomplete="off" enterkeyhint="search" aria-label="Search for a book by title or author" value="${esc(state.query)}">
+    </div>
+    <div class="section" id="results">${resultsHtml()}</div>
+    ${src ? '' : `<div class="or">or</div>${screenshotButton()}`}`;
+}
+
+function resultsHtml() {
+  if (state.searching && !state.results.length) return `<p class="footnote">Searching…</p>`;
+  if (!state.query || state.query.length < 2) return '';
+  if (!state.results.length) return `<p class="footnote">Nothing found for “${esc(state.query)}”.</p>`;
+  return `<ul class="rows">${state.results.map((r, i) => {
+    const onList = state.books.some((b) => b.title.toLowerCase() === r.title.toLowerCase() && b.status !== 'read');
+    return row(
+      r,
+      onList
+        ? `<button class="btn small" disabled>On your list</button>`
+        : `<button class="btn small primary" data-action="add" data-i="${i}">Add to pile</button>`,
+      esc(joinDots([r.year, r.pages && `${r.pages} pp`]))
+    );
+  }).join('')}</ul>`;
+}
+
+function viewShelf() {
+  const next = byStatus('next');
+  const tbr = pile();
+  const read = byStatus('read').sort((a, b) => (b.finishedAt ?? '').localeCompare(a.finishedAt ?? ''));
+  if (!next.length && !tbr.length && !read.length) {
+    return `${masthead('Your shelf')}<div class="empty"><p>No books yet.</p><a class="btn primary" href="#add">Add a book</a></div>`;
+  }
+  const section = (title, books, actions, note) =>
+    books.length
+      ? `<div class="section"><h2>${title}</h2><ul class="rows">${books.map((b) => row(b, actions(b), note(b))).join('')}</ul></div>`
+      : '';
+  return `${masthead('Your shelf')}
+    ${section('Up next', next,
+      (b) => `<button class="btn small primary" data-action="finish" data-id="${b.id}">Finished it</button>
+              <button class="btn small" data-action="unpick" data-id="${b.id}">Back to pile</button>`,
+      (b) => esc(joinDots([b.pages && `${b.pages} pp`, hoursFor(b.pages)])))}
+    ${section('On the pile', tbr,
+      (b) => `<button class="btn small" data-action="remove" data-id="${b.id}">Remove</button>`,
+      (b) => esc(joinDots([`Added ${shortDate(b.addedAt)}`, sourceLabel(b)])))}
+    ${section('Read', read,
+      (b) => `<button class="btn small" data-action="remove" data-id="${b.id}">Remove</button>`,
+      (b) => esc(b.finishedAt ? `Finished ${shortDate(b.finishedAt)}` : ''))}`;
+}
+
+// ---------------------------------------------------------------------------
+// Rendering and routing
+// ---------------------------------------------------------------------------
+
+function render() {
+  const inboxCount = byStatus('inbox').length;
+  const badge = document.querySelector('.tabs .badge');
+  badge.hidden = inboxCount === 0;
+  badge.textContent = inboxCount;
+  document.querySelectorAll('.tabs a').forEach((a) => {
+    if (a.dataset.tab === state.view) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  });
+
+  if (state.loadError) {
+    app.innerHTML = `${masthead('The Reading Room', 'Something is wrong')}<div class="note error" role="alert">${esc(state.loadError)}</div>
+      <button class="btn wide" data-action="reload">Try again</button>`;
+    return;
+  }
+  if (!state.loaded) return;
+
+  const views = { choose: viewChoose, inbox: viewInbox, add: viewAdd, shelf: viewShelf };
+  app.innerHTML = (views[state.view] ?? viewChoose)();
+  if (state.view === 'choose' && !state.open) attachSwipe();
+}
+
+function route() {
+  const [name, query] = location.hash.replace(/^#/, '').split('?');
+  const view = ['choose', 'inbox', 'add', 'shelf'].includes(name) ? name : 'choose';
+  if (view !== state.view) {
+    state.open = false;
+    state.expanded = false;
+  }
+  state.view = view;
+  state.params = new URLSearchParams(query ?? '');
+  if (view === 'add' && state.params.get('q') && !state.query) {
+    state.query = state.params.get('q');
+    runSearch();
+  }
+  render();
+  window.scrollTo(0, 0);
+  if (view === 'add') document.getElementById('q')?.focus({ preventScroll: true });
+}
+
+async function load() {
+  try {
+    const { books } = await api('/api/books');
+    state.books = books;
+    state.loaded = true;
+    state.loadError = null;
+  } catch (err) {
+    state.loadError = err.message;
+  }
+  render();
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+async function patch(id, body) {
+  const { book } = await api(`/api/books/${id}`, { method: 'PATCH', body });
+  updateBook(book);
+  return book;
+}
+
+const actions = {
+  async skip() {
+    const b = pile()[0];
+    if (!b) return;
+    state.open = false;
+    state.expanded = false;
+    b.skippedAt = new Date().toISOString(); // move it to the back straight away
+    render();
+    await patch(b.id, { skip: true });
+  },
+  async choose() {
+    const b = pile()[0];
+    if (!b) return;
+    state.open = false;
+    state.expanded = false;
+    b.status = 'next';
+    render();
+    await patch(b.id, { status: 'next' });
+    toast(`Up next: ${b.title}`);
+  },
+  close() {
+    state.open = false;
+    state.expanded = false;
+    render();
+  },
+  expand() {
+    state.expanded = !state.expanded;
+    render();
+  },
+  async keep(id) {
+    await patch(id, { status: 'tbr' });
+    render();
+  },
+  async wrong(id) {
+    const b = state.books.find((x) => x.id === id);
+    await api(`/api/books/${id}`, { method: 'DELETE' });
+    state.books = state.books.filter((x) => x.id !== id);
+    state.query = b?.title ?? '';
+    state.results = [];
+    location.hash = b?.sourceUrl ? `#add?src=${encodeURIComponent(b.sourceUrl)}` : '#add';
+    runSearch();
+  },
+  async add(_, el) {
+    const r = state.results[Number(el.dataset.i)];
+    if (!r) return;
+    el.disabled = true;
+    el.textContent = 'Adding…';
+    const src = state.params.get('src');
+    const { book, duplicate } = await api('/api/books', {
+      method: 'POST',
+      body: {
+        ...r,
+        source: src ? (/instagram\.com/i.test(src) ? 'instagram' : 'link') : 'search',
+        sourceUrl: src ?? undefined,
+      },
+    });
+    updateBook(book);
+    toast(duplicate ? `${book.title} is already on your list` : `Added ${book.title}`);
+    if (src) {
+      state.query = '';
+      state.results = [];
+      location.hash = '#choose';
+    } else {
+      document.getElementById('results').innerHTML = resultsHtml();
+    }
+  },
+  async finish(id) {
+    const b = await patch(id, { status: 'read' });
+    render();
+    toast(`Finished ${b.title}`);
+  },
+  async unpick(id) {
+    await patch(id, { status: 'tbr' });
+    render();
+  },
+  async remove(id) {
+    const b = state.books.find((x) => x.id === id);
+    if (!b || !confirm(`Remove ${b.title} from your list?`)) return;
+    await api(`/api/books/${id}`, { method: 'DELETE' });
+    state.books = state.books.filter((x) => x.id !== id);
+    render();
+  },
+  reload() {
+    state.loadError = null;
+    load();
+  },
+};
+
+async function upload(file) {
+  if (!file) return;
+  state.busy = true;
+  render();
+  try {
+    const form = new FormData();
+    form.append('image', file);
+    const { added } = await api('/api/identify', { method: 'POST', body: form });
+    added.forEach(updateBook);
+    state.busy = false;
+    const fresh = added.filter((b) => !b.duplicate).length;
+    if (location.hash.startsWith('#inbox')) {
+      state.params = new URLSearchParams({ found: String(added.length) });
+      render();
+    } else {
+      location.hash = `#inbox?found=${added.length}`;
+    }
+    toast(added.length ? `Found ${added.length} book${added.length === 1 ? '' : 's'}${fresh < added.length ? ` (${added.length - fresh} already on your list)` : ''}` : 'No books found in that one');
+  } catch (err) {
+    state.busy = false;
+    render();
+    toast(err.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Search (as you type)
+// ---------------------------------------------------------------------------
+
+let searchTimer;
+let searchSeq = 0;
+function runSearch() {
+  clearTimeout(searchTimer);
+  const q = state.query.trim();
+  if (q.length < 2) {
+    state.results = [];
+    state.searching = false;
+    const el = document.getElementById('results');
+    if (el) el.innerHTML = resultsHtml();
+    return;
+  }
+  state.searching = true;
+  searchTimer = setTimeout(async () => {
+    const seq = ++searchSeq;
+    try {
+      const { results } = await api(`/api/search?q=${encodeURIComponent(q)}`);
+      if (seq !== searchSeq) return;
+      state.results = results;
+    } catch (err) {
+      if (seq !== searchSeq) return;
+      state.results = [];
+      toast(err.message);
+    }
+    state.searching = false;
+    const el = document.getElementById('results');
+    if (el) el.innerHTML = resultsHtml();
+  }, 350);
+}
+
+// ---------------------------------------------------------------------------
+// Swiping the top card
+// ---------------------------------------------------------------------------
+
+let suppressClick = false;
+
+function attachSwipe() {
+  const card = document.getElementById('top-card');
+  if (!card) return;
+  const hintL = card.querySelector('.swipe-hint.left');
+  const hintR = card.querySelector('.swipe-hint.right');
+  let startX = 0;
+  let startY = 0;
+  let dx = 0;
+  let active = false;
+  let moved = false;
+
+  card.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    active = true;
+    moved = false;
+    startX = e.clientX;
+    startY = e.clientY;
+    dx = 0;
+    card.classList.remove('settle');
+  });
+
+  card.addEventListener('pointermove', (e) => {
+    if (!active) return;
+    dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+    if (!moved && Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) {
+      moved = true;
+      card.setPointerCapture(e.pointerId);
+      card.classList.add('dragging');
+    }
+    if (!moved) return;
+    card.style.transform = `translateX(${dx}px) rotate(${dx / 18}deg)`;
+    hintL.style.opacity = Math.min(1, Math.max(0, -dx / 110));
+    hintR.style.opacity = Math.min(1, Math.max(0, dx / 110));
+  });
+
+  const end = () => {
+    if (!active) return;
+    active = false;
+    card.classList.remove('dragging');
+    if (!moved) return;
+    suppressClick = true;
+    if (Math.abs(dx) > 110) {
+      const dir = dx > 0 ? 1 : -1;
+      const go = () => (dir > 0 ? actions.choose() : actions.skip()).catch((err) => toast(err.message));
+      if (reduceMotion.matches) return go();
+      card.classList.add('leave');
+      card.style.transform = `translateX(${dir * 480}px) rotate(${dir * 24}deg)`;
+      setTimeout(go, 260);
+    } else {
+      card.classList.add('settle');
+      card.style.transform = '';
+      hintL.style.opacity = 0;
+      hintR.style.opacity = 0;
+    }
+  };
+  card.addEventListener('pointerup', end);
+  card.addEventListener('pointercancel', end);
+
+  card.addEventListener('click', () => {
+    if (suppressClick) {
+      suppressClick = false;
+      return;
+    }
+    state.open = true;
+    render();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+app.addEventListener('click', async (e) => {
+  const el = e.target.closest('[data-action]');
+  if (!el || el.tagName === 'INPUT') return;
+  const fn = actions[el.dataset.action];
+  if (!fn) return;
+  e.preventDefault();
+  try {
+    await fn(el.dataset.id ? Number(el.dataset.id) : undefined, el);
+  } catch (err) {
+    toast(err.message);
+    load();
+  }
+});
+
+app.addEventListener('change', (e) => {
+  if (e.target.matches('[data-action="upload"]')) upload(e.target.files?.[0]);
+});
+
+app.addEventListener('input', (e) => {
+  if (e.target.id === 'q') {
+    state.query = e.target.value;
+    runSearch();
+  }
+});
+
+// A cover that fails to load leaves the cloth cover underneath showing.
+document.addEventListener('error', (e) => {
+  if (e.target.tagName === 'IMG' && e.target.closest('.cover')) e.target.remove();
+}, true);
+
+document.addEventListener('keydown', (e) => {
+  if (state.view !== 'choose' || e.target.matches('input, textarea')) return;
+  if (e.key === 'ArrowLeft') actions.skip().catch((err) => toast(err.message));
+  if (e.key === 'ArrowRight') actions.choose().catch((err) => toast(err.message));
+  if (e.key === 'Escape' && state.open) actions.close();
+});
+
+window.addEventListener('hashchange', route);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && state.loaded) load();
+});
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+
+route();
+load();
