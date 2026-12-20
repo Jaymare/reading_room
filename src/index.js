@@ -73,6 +73,7 @@ const ADDED_COLUMNS = [
   `ALTER TABLE books ADD COLUMN cover_checked_at TEXT`,
   `ALTER TABLE books ADD COLUMN user_id INTEGER`,
   `ALTER TABLE jobs ADD COLUMN user_id INTEGER`,
+  `ALTER TABLE login_failures ADD COLUMN ip TEXT`,
 ];
 const AFTER_COLUMNS = [`CREATE INDEX IF NOT EXISTS books_user_status ON books (user_id, status)`];
 
@@ -597,25 +598,37 @@ async function currentUser(request, env) {
 
 const slow = () => new Promise((r) => setTimeout(r, 1000)); // slows down password guessing
 
-// At most 10 wrong passwords per name, and 100 across the whole app, in any 15 minutes.
-const FAILS_PER_NAME = 10;
-const FAILS_IN_TOTAL = 100;
+// Wrong passwords are counted per device's internet address, so someone guessing can't lock
+// everyone else out. In any 15 minutes, one address gets 10 tries at a name and 30 tries in all.
+// A very high count against one name from anywhere (200) also pauses that name.
+const FAILS_PER_NAME_HERE = 10;
+const FAILS_HERE = 30;
+const FAILS_PER_NAME_ANYWHERE = 200;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
 
-async function checkNotLockedOut(env, nameKey) {
+function clientIp(request) {
+  return request.headers.get('CF-Connecting-IP') ?? 'unknown';
+}
+
+async function checkNotLockedOut(env, nameKey, ip) {
   const since = nowIso(-FAIL_WINDOW_MS);
-  const [mine, all] = await env.DB.batch([
+  const [nameHere, here, nameAnywhere] = await env.DB.batch([
+    env.DB.prepare('SELECT COUNT(*) AS n FROM login_failures WHERE name_key = ? AND ip = ? AND at > ?').bind(nameKey, ip, since),
+    env.DB.prepare('SELECT COUNT(*) AS n FROM login_failures WHERE ip = ? AND at > ?').bind(ip, since),
     env.DB.prepare('SELECT COUNT(*) AS n FROM login_failures WHERE name_key = ? AND at > ?').bind(nameKey, since),
-    env.DB.prepare('SELECT COUNT(*) AS n FROM login_failures WHERE at > ?').bind(since),
   ]);
-  if (mine.results[0].n >= FAILS_PER_NAME || all.results[0].n >= FAILS_IN_TOTAL) {
+  if (
+    nameHere.results[0].n >= FAILS_PER_NAME_HERE ||
+    here.results[0].n >= FAILS_HERE ||
+    nameAnywhere.results[0].n >= FAILS_PER_NAME_ANYWHERE
+  ) {
     throw new HttpError(429, 'Too many wrong passwords. Wait 15 minutes and try again.');
   }
 }
 
-async function recordFailure(env, nameKey) {
+async function recordFailure(env, nameKey, ip) {
   await env.DB.batch([
-    env.DB.prepare('INSERT INTO login_failures (name_key, at) VALUES (?, ?)').bind(nameKey, nowIso()),
+    env.DB.prepare('INSERT INTO login_failures (name_key, ip, at) VALUES (?, ?, ?)').bind(nameKey, ip, nowIso()),
     env.DB.prepare('DELETE FROM login_failures WHERE at < ?').bind(nowIso(-24 * 60 * 60 * 1000)),
   ]);
   await slow();
@@ -628,7 +641,7 @@ async function handleLogin(request, env) {
   if (!name || !password) throw new HttpError(400, 'Enter your name and password.');
   if (password.length > 200) throw new HttpError(400, "That name and password don't match.");
   const nameKey = name.slice(0, 40).toLowerCase();
-  await checkNotLockedOut(env, nameKey);
+  await checkNotLockedOut(env, nameKey, clientIp(request));
 
   const { count } = await env.DB.prepare('SELECT COUNT(*) AS count FROM users').first();
   if (count === 0) {
@@ -639,7 +652,7 @@ async function handleLogin(request, env) {
     const key = toHex(crypto.getRandomValues(new Uint8Array(16)));
     const ok = sameString(await hmac(key, password), await hmac(key, env.APP_PASSWORD));
     if (!ok) {
-      await recordFailure(env, nameKey);
+      await recordFailure(env, nameKey, clientIp(request));
       throw new HttpError(401, 'To set up the app, sign in with your name and the app password (APP_PASSWORD).');
     }
     // Only ever succeeds once, even if two people try at the same moment.
@@ -660,7 +673,7 @@ async function handleLogin(request, env) {
 
   const user = await env.DB.prepare('SELECT * FROM users WHERE name_key = ?').bind(nameKey).first();
   if (!user || !(await checkPassword(password, user.password_hash))) {
-    await recordFailure(env, nameKey);
+    await recordFailure(env, nameKey, clientIp(request));
     throw new HttpError(401, "That name and password don't match.");
   }
   await env.DB.prepare('DELETE FROM login_failures WHERE name_key = ?').bind(nameKey).run();

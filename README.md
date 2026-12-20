@@ -75,7 +75,7 @@ Everyone's screenshots are read with your Gemini key, so each person can have up
 ## Security
 
 - **Keys stay on the server.** `GEMINI_API_KEY`, `GOOGLE_BOOKS_KEY` and `APP_PASSWORD` are Cloudflare secrets. They're never in this repository and never sent to anyone's phone or browser.
-- **Passwords** are stored only as salted PBKDF2 hashes. After 10 wrong passwords for a name (or 100 across the app) in 15 minutes, sign-in pauses for 15 minutes.
+- **Passwords** are stored only as salted PBKDF2 hashes. Wrong passwords are limited per device's internet address (10 tries at a name, 30 in all, per 15 minutes), so someone guessing gets locked out without locking anyone else out.
 - **Sign-in cookies** are signed with a random secret the app creates for itself, kept in the database, so a cookie can't be used to work out anyone's password. Resetting someone's password signs them out everywhere; removing someone locks them out at once.
 - **Private lists:** every request only ever reads or changes the signed-in person's own books.
 - **Invite and reset links** are long random codes that work once and expire after a week.
