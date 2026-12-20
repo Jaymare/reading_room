@@ -275,7 +275,7 @@ function viewInbox() {
         ${items.map((b) => row(
           b,
           `<button class="btn small primary" data-action="keep" data-id="${b.id}">Keep</button>
-           <button class="btn small" data-action="wrong" data-id="${b.id}">Not this one</button>`,
+           <button class="btn small" data-action="discard" data-id="${b.id}">Discard</button>`,
           esc(joinDots([b.year, sourceLabel(b), `${shortDate(b.addedAt)}`]))
         )).join('')}
       </ul></div>`
@@ -505,14 +505,12 @@ const actions = {
     await patch(id, { status: 'tbr' });
     render();
   },
-  async wrong(id) {
+  async discard(id) {
     const b = state.books.find((x) => x.id === id);
     await api(`/api/books/${id}`, { method: 'DELETE' });
     state.books = state.books.filter((x) => x.id !== id);
-    state.query = b?.title ?? '';
-    state.results = [];
-    location.hash = b?.sourceUrl ? `#add?src=${encodeURIComponent(b.sourceUrl)}` : '#add';
-    runSearch();
+    render();
+    if (b) toast(`Discarded ${b.title}`);
   },
   async add(_, el) {
     const r = state.results[Number(el.dataset.i)];

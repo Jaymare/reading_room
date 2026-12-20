@@ -2,7 +2,7 @@
 
 A small personal app for saving books you see on Instagram and choosing what to read next.
 
-- **Share a screenshot** of an Instagram post to the app from your Android share sheet. Gemini reads the covers and captions and finds every book in it. Each book lands in **Shared** for you to keep or reject.
+- **Share a screenshot** of an Instagram post to the app from your Android share sheet. Gemini reads the covers and captions and finds every book in it. Each book lands in **Shared** for you to keep or discard.
 - **Share a post's link** and the app opens **Add** with the link saved, so you can type the title.
 - **Search** by title or author to add a book by hand.
 - **Choose** shows your pile one cover at a time. Swipe right (or tap **Read next**) to pick it, or swipe left to pass and send it to the back. Tap the cover to open the jacket: blurb, opening line and a preview link when there is one.
@@ -75,6 +75,6 @@ Open http://localhost:8787. Locally the database is a file under `.wrangler/`, s
 ## Notes
 
 - **Instagram links:** Instagram doesn't let other apps read a post's caption, so a shared link alone can't be turned into a book. Screenshots work much better.
-- **Wrong match?** In **Shared**, tap **Not this one**: it opens search with that title filled in.
+- **Don't want one?** In **Shared**, tap **Discard** to drop it. If a book was matched to the wrong edition, discard it and add the right one from **Add**.
 - **Blurbs and opening lines** come from Google Books and Open Library and are missing for some books. The jacket hides whatever isn't there.
 - **Updating the app on your phone:** after changing files in `public/`, bump `VERSION` in `public/sw.js` so phones pick up the new files.
