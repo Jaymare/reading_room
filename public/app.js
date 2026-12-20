@@ -44,10 +44,20 @@ function hoursFor(pages) {
   return `about ${h} hour${h === 1 ? '' : 's'}`;
 }
 
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+function ordinal(n) {
+  const tens = n % 100;
+  if (tens >= 11 && tens <= 13) return `${n}th`;
+  return `${n}${{ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] ?? 'th'}`;
+}
+
+// "20th December, 2026"
 function shortDate(iso) {
   if (!iso) return '';
   const d = new Date(iso);
-  return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  if (Number.isNaN(d.getTime())) return '';
+  return `${ordinal(d.getDate())} ${MONTHS[d.getMonth()]}, ${d.getFullYear()}`;
 }
 
 function sourceLabel(b) {
@@ -269,7 +279,9 @@ function viewInbox() {
           esc(joinDots([b.year, sourceLabel(b), `${shortDate(b.addedAt)}`]))
         )).join('')}
       </ul></div>`
-    : `<div class="empty"><p>Nothing waiting. Share a screenshot from Instagram to The Reading Room, and the books in it will appear here for you to check.</p></div>`;
+    : state.busy
+      ? `<div class="empty"><p>The books in your screenshot will appear here in a moment.</p></div>`
+      : `<div class="empty"><p>Nothing waiting. Share a screenshot from Instagram to The Reading Room, and the books in it will appear here for you to check.</p></div>`;
 
   return `${masthead('Just shared')}${note}${screenshotButton()}${list}`;
 }
@@ -406,6 +418,7 @@ function route() {
   }
   state.view = view;
   state.params = new URLSearchParams(query ?? '');
+  if (view === 'inbox' && state.params.get('job')) watchJob(Number(state.params.get('job')));
   if (view === 'add' && state.params.get('q') && !state.query) {
     state.query = state.params.get('q');
     runSearch();
@@ -572,22 +585,48 @@ async function upload(file) {
   try {
     const form = new FormData();
     form.append('image', file);
-    const { added } = await api('/api/identify', { method: 'POST', body: form });
-    added.forEach(updateBook);
-    state.busy = false;
-    const fresh = added.filter((b) => !b.duplicate).length;
-    if (location.hash.startsWith('#inbox')) {
-      state.params = new URLSearchParams({ found: String(added.length) });
-      render();
-    } else {
-      location.hash = `#inbox?found=${added.length}`;
-    }
-    toast(added.length ? `Found ${added.length} book${added.length === 1 ? '' : 's'}${fresh < added.length ? ` (${added.length - fresh} already on your list)` : ''}` : 'No books found in that one');
+    const { job } = await api('/api/identify', { method: 'POST', body: form });
+    location.hash = `#inbox?job=${job}`;
   } catch (err) {
     state.busy = false;
     render();
     toast(err.message);
   }
+}
+
+// A screenshot is read in the background; check on it every couple of seconds.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function watchJob(id) {
+  if (state.watching === id) return;
+  state.watching = id;
+  state.busy = true;
+  render();
+  let result = null;
+  for (let i = 0; i < 60 && state.watching === id; i++) {
+    await sleep(2000);
+    try {
+      result = await api(`/api/jobs/${id}`);
+    } catch {
+      continue; // a blip in the connection; keep checking
+    }
+    if (result.status !== 'working') break;
+  }
+  if (state.watching !== id) return;
+  state.watching = null;
+  state.busy = false;
+  if (result?.status === 'done') {
+    await load();
+    history.replaceState(null, '', `#inbox?found=${result.found}`);
+    state.params = new URLSearchParams({ found: String(result.found) });
+    const n = result.found;
+    const dupes = result.duplicates ?? 0;
+    toast(n ? `Found ${n} book${n === 1 ? '' : 's'}${dupes ? ` (${dupes} already on your list)` : ''}` : 'No books found in that one');
+  } else {
+    const error = result?.error || 'Reading that screenshot took too long. Try again.';
+    history.replaceState(null, '', `#inbox?error=${encodeURIComponent(error)}`);
+    state.params = new URLSearchParams({ error });
+  }
+  render();
 }
 
 // ---------------------------------------------------------------------------

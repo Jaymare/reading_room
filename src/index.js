@@ -32,6 +32,15 @@ const SCHEMA = [
     finished_at TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS books_status ON books (status)`,
+  // One row per shared screenshot, so the app can open at once and show progress.
+  `CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    status TEXT NOT NULL DEFAULT 'working',
+    found INTEGER,
+    duplicates INTEGER,
+    error TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+  )`,
 ];
 
 // Columns added after the first version. Adding one that already exists fails harmlessly.
@@ -128,7 +137,7 @@ async function insertBook(env, book) {
 async function getJson(url, headers = {}) {
   const res = await fetch(url, {
     headers: { 'User-Agent': USER_AGENT, Accept: 'application/json', ...headers },
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(6000),
   });
   if (!res.ok) throw new Error(`${new URL(url).hostname} answered ${res.status}`);
   return res.json();
@@ -375,7 +384,7 @@ async function identifyBooks(env, file) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(45000),
+    signal: AbortSignal.timeout(22000),
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
@@ -400,10 +409,10 @@ async function identifyBooks(env, file) {
 // Read a screenshot, match each book to the catalogue, and add them to the inbox to confirm.
 async function addFromScreenshot(env, file, sourceUrl) {
   const found = await identifyBooks(env, file);
+  // Look all the books up at once rather than one after another.
+  const looked = await Promise.all(found.map(async (raw) => ({ raw, full: await enrich(env, await matchBook(raw.title, raw.author)) })));
   const added = [];
-  for (const raw of found) {
-    const match = await matchBook(raw.title, raw.author);
-    const full = await enrich(env, match);
+  for (const { raw, full } of looked) {
     const { book, duplicate } = await insertBook(env, {
       ...full,
       source: sourceUrl && /instagram\.com/i.test(sourceUrl) ? 'instagram' : 'screenshot',
@@ -507,20 +516,39 @@ function firstUrl(text) {
   return text?.match(/https?:\/\/\S+/)?.[0] ?? null;
 }
 
-async function handleShare(request, env) {
+// Reading a screenshot takes a while (Gemini, then a lookup per book). Android keeps the app on
+// its splash screen until the share is answered, so answer at once and do the work afterwards.
+async function startScreenshotJob(env, ctx, file, sourceUrl) {
+  const job = await env.DB.prepare(`INSERT INTO jobs (status) VALUES ('working') RETURNING id`).first();
+  const work = (async () => {
+    try {
+      const added = await addFromScreenshot(env, file, sourceUrl);
+      await env.DB.prepare(`UPDATE jobs SET status = 'done', found = ?, duplicates = ? WHERE id = ?`)
+        .bind(added.length, added.filter((b) => b.duplicate).length, job.id)
+        .run();
+    } catch (err) {
+      console.error('Screenshot job failed', err);
+      await env.DB.prepare(`UPDATE jobs SET status = 'failed', error = ? WHERE id = ?`)
+        .bind(err instanceof HttpError ? err.message : 'Something went wrong reading that screenshot.', job.id)
+        .run();
+    }
+  })();
+  ctx.waitUntil(work);
+  return job.id;
+}
+
+async function handleShare(request, env, ctx) {
   const form = await request.formData();
   const image = form.get('image');
   const text = [form.get('title'), form.get('text'), form.get('url')].filter(Boolean).join(' ');
   const link = firstUrl(text);
 
   if (image && typeof image !== 'string' && image.size > 0) {
-    try {
-      const added = await addFromScreenshot(env, image, link);
-      return Response.redirect(new URL(`/#inbox?found=${added.length}`, request.url), 303);
-    } catch (err) {
-      const msg = encodeURIComponent(err.message || 'Something went wrong reading that screenshot.');
-      return Response.redirect(new URL(`/#inbox?error=${msg}`, request.url), 303);
+    if (image.size > MAX_IMAGE_BYTES) {
+      return Response.redirect(new URL(`/#inbox?error=${encodeURIComponent('That image is too large (15 MB is the limit).')}`, request.url), 303);
     }
+    const id = await startScreenshotJob(env, ctx, image, link);
+    return Response.redirect(new URL(`/#inbox?job=${id}`, request.url), 303);
   }
 
   // A shared link (Instagram shares a post's link, not its caption): open the add screen,
@@ -604,8 +632,19 @@ async function handleApi(request, env, url, ctx) {
     const form = await request.formData();
     const image = form.get('image');
     if (!image || typeof image === 'string') throw new HttpError(400, 'No image was sent.');
-    const added = await addFromScreenshot(env, image, null);
-    return json({ added });
+    if (image.size > MAX_IMAGE_BYTES) throw new HttpError(413, 'That image is too large (15 MB is the limit).');
+    return json({ job: await startScreenshotJob(env, ctx, image, null) }, 202);
+  }
+
+  const job = pathname.match(/^\/api\/jobs\/(\d+)$/);
+  if (job && method === 'GET') {
+    const row = await env.DB.prepare('SELECT * FROM jobs WHERE id = ?').bind(Number(job[1])).first();
+    if (!row) throw new HttpError(404, 'Unknown job.');
+    const ageSeconds = Math.round((Date.now() - Date.parse(row.created_at)) / 1000);
+    // Background work is cut off if it runs too long; report that rather than wait forever.
+    const status = row.status === 'working' && ageSeconds > 90 ? 'failed' : row.status;
+    const error = status === 'failed' && !row.error ? 'Reading that screenshot took too long. Try again.' : row.error;
+    return json({ status, found: row.found, duplicates: row.duplicates, error, ageSeconds });
   }
 
   throw new HttpError(404, 'Not found.');
@@ -642,7 +681,7 @@ export default {
 
     try {
       await ensureSchema(env);
-      if (isShare) return await handleShare(request, env);
+      if (isShare) return await handleShare(request, env, ctx);
       return await handleApi(request, env, url, ctx);
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
