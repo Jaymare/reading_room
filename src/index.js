@@ -331,17 +331,81 @@ class HttpError extends Error {
   }
 }
 
-function json(data, status = 200) {
+function json(data, status = 200, headers = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers },
   });
 }
 
-// Cloudflare Access adds this header to every request it lets through. Its absence means
-// Access isn't protecting this address yet, so the API refuses rather than serve the public.
-function accessOk(request, env) {
-  return env.ALLOW_NO_ACCESS === 'true' || request.headers.has('Cf-Access-Jwt-Assertion');
+// ---------------------------------------------------------------------------
+// Signing in
+// ---------------------------------------------------------------------------
+// The app is protected by a password you set as the APP_PASSWORD secret. Signing in gives the
+// browser a cookie, valid for a year, signed with that password, so changing the password
+// signs every device out. Cloudflare Access also works: requests it lets through are allowed.
+
+const COOKIE = 'rr_session';
+const SESSION_SECONDS = 365 * 24 * 60 * 60;
+
+async function hmac(secret, message) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function sameString(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function readCookie(request, name) {
+  const header = request.headers.get('Cookie') ?? '';
+  for (const part of header.split(/;\s*/)) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i) === name) return part.slice(i + 1);
+  }
+  return null;
+}
+
+// 'ok', 'signin' (a password is set but this browser isn't signed in) or 'unset' (nothing protects the app).
+async function authorized(request, env) {
+  if (env.ALLOW_NO_ACCESS === 'true') return 'ok';
+  if (request.headers.has('Cf-Access-Jwt-Assertion')) return 'ok';
+  if (!env.APP_PASSWORD) return 'unset';
+  const value = readCookie(request, COOKIE);
+  if (!value) return 'signin';
+  const [expires, sig] = value.split('.');
+  if (!expires || !sig || Number(expires) < Date.now() / 1000) return 'signin';
+  return sameString(sig, await hmac(env.APP_PASSWORD, `session:${expires}`)) ? 'ok' : 'signin';
+}
+
+async function handleLogin(request, env) {
+  if (!env.APP_PASSWORD) {
+    return json({ error: 'No password is set yet. Add an APP_PASSWORD secret in Cloudflare (README, step 4).' }, 503);
+  }
+  const input = await request.json().catch(() => ({}));
+  const given = typeof input.password === 'string' ? input.password : '';
+  // Compare signatures rather than the passwords themselves, so the time taken gives nothing away.
+  const ok = sameString(await hmac(env.APP_PASSWORD, `pw:${given}`), await hmac(env.APP_PASSWORD, `pw:${env.APP_PASSWORD}`));
+  if (!ok) {
+    await new Promise((r) => setTimeout(r, 1000)); // slows down guessing
+    return json({ error: "That password isn't right." }, 401);
+  }
+  const expires = Math.floor(Date.now() / 1000) + SESSION_SECONDS;
+  const value = `${expires}.${await hmac(env.APP_PASSWORD, `session:${expires}`)}`;
+  // SameSite=None so the cookie also comes along when Android hands a shared screenshot to the app.
+  return json({ ok: true }, 200, {
+    'Set-Cookie': `${COOKIE}=${value}; Path=/; Max-Age=${SESSION_SECONDS}; HttpOnly; Secure; SameSite=None`,
+  });
 }
 
 function firstUrl(text) {
@@ -456,11 +520,25 @@ export default {
 
     if (!isApi && !isShare) return env.ASSETS.fetch(request);
 
-    if (!accessOk(request, env)) {
-      return json(
-        { error: 'This app is not protected by Cloudflare Access yet, so it is switched off. See the README, step 5.' },
-        403
-      );
+    // Changes made with fetch() from the app carry this header. Another website can't add it
+    // to a request without the browser first asking this server, which never says yes.
+    if (isApi && request.method !== 'GET' && request.headers.get('X-Requested-With') !== 'reading-room') {
+      return json({ error: 'Requests must come from the app.' }, 403);
+    }
+
+    if (url.pathname === '/api/login' && request.method === 'POST') return handleLogin(request, env);
+    if (url.pathname === '/api/logout' && request.method === 'POST') {
+      return json({ ok: true }, 200, { 'Set-Cookie': `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None` });
+    }
+
+    const auth = await authorized(request, env);
+    if (auth !== 'ok') {
+      if (isShare) return Response.redirect(new URL('/#signin', request.url), 303);
+      const error =
+        auth === 'unset'
+          ? 'No password is set, so the app is switched off. Add an APP_PASSWORD secret in Cloudflare (README, step 4).'
+          : 'Please sign in.';
+      return json({ error, signIn: auth === 'signin' }, auth === 'unset' ? 503 : 401);
     }
 
     try {

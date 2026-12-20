@@ -36,19 +36,20 @@ The app creates its table itself the first time it runs.
 
 To use a different Gemini model, change `GEMINI_MODEL` in `wrangler.jsonc`.
 
-### 4. Lock it to just you (important)
+### 4. Set your password (important)
 
-Until this is on, the app's server refuses every request, so nobody else can use your list or your Gemini key.
+Until a password is set, the app's server refuses every request, so nobody else can use your list or your Gemini key.
 
-1. Open the Worker → **Settings → Domains & Routes**.
-2. For **workers.dev**, select **Enable Cloudflare Access**. Do the same for **Preview URLs**.
-3. Select **Manage Cloudflare Access** and make sure the policy allows only your own email address.
+1. In the Worker → **Settings → Variables and Secrets → Add**.
+2. Type **Secret**, name `APP_PASSWORD`, value a password of your choice. Make it long (a short phrase is good): it's the only thing guarding the app. Save.
 
-When you open the app, Cloudflare emails you a sign-in code. After that you stay signed in for the session length set in Access (you can make it a month).
+The app asks for it once on each device and then keeps you signed in for a year. Changing `APP_PASSWORD` signs every device out.
+
+*Alternative:* if you'd rather use Cloudflare Access (emailed sign-in codes), enable it for **workers.dev** and **Preview URLs** under the Worker's **Settings → Domains & Routes**, with a policy allowing only your email. Requests Access lets through are allowed without the password. Access needs Cloudflare Zero Trust, which asks for a payment method even on its free plan.
 
 ### 5. Install it on your phone
 
-1. Open your `reading-room.<your-subdomain>.workers.dev` address in Chrome on Android and sign in.
+1. Open your `reading-room.<your-subdomain>.workers.dev` address in Chrome on Android and sign in with your password.
 2. Chrome menu → **Add to Home screen** → **Install**.
 3. Now **The Reading Room** appears in the share sheet. In Instagram, take a screenshot, tap **Share** on the preview and choose it.
 
@@ -56,7 +57,7 @@ When you open the app, Cloudflare emails you a sign-in code. After that you stay
 
 ```sh
 npm install
-cp .dev.vars.example .dev.vars   # then put your Gemini key in .dev.vars
+cp .dev.vars.example .dev.vars   # then put your Gemini key and a password in .dev.vars
 npm run dev
 ```
 

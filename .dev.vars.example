@@ -1,5 +1,4 @@
 # For running the app on your own computer with `npm run dev`.
-# Copy this file to .dev.vars (which git ignores) and fill in your key.
+# Copy this file to .dev.vars (which git ignores) and fill in your values.
 GEMINI_API_KEY=your-key-from-aistudio.google.com
-# Lets the API work locally without Cloudflare Access. Never set this on the live app.
-ALLOW_NO_ACCESS=true
+APP_PASSWORD=choose-a-password

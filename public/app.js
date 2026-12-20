@@ -64,7 +64,7 @@ function joinDots(parts) {
 }
 
 async function api(path, { method = 'GET', body } = {}) {
-  const opts = { method, credentials: 'same-origin', headers: {} };
+  const opts = { method, credentials: 'same-origin', headers: { 'X-Requested-With': 'reading-room' } };
   if (body instanceof FormData) opts.body = body;
   else if (body !== undefined) {
     opts.body = JSON.stringify(body);
@@ -72,6 +72,10 @@ async function api(path, { method = 'GET', body } = {}) {
   }
   const res = await fetch(path, opts);
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && data.signIn) {
+    state.needSignIn = true;
+    render();
+  }
   if (!res.ok) throw new Error(data.error || `Something went wrong (${res.status}).`);
   return data;
 }
@@ -302,6 +306,34 @@ function viewShelf() {
       (b) => esc(b.finishedAt ? `Finished ${shortDate(b.finishedAt)}` : ''))}`;
 }
 
+function viewSignIn() {
+  return `${masthead('Welcome back')}
+    <form class="signin" data-form="signin">
+      <label for="pw" class="label">Password</label>
+      <input id="pw" name="password" type="password" autocomplete="current-password" required>
+      ${state.signInError ? `<div class="note error" role="alert">${esc(state.signInError)}</div>` : ''}
+      <button class="btn primary wide" type="submit" ${state.signingIn ? 'disabled' : ''}>${state.signingIn ? 'Signing in…' : 'Sign in'}</button>
+      <p class="footnote">You'll stay signed in on this device for a year.</p>
+    </form>`;
+}
+
+async function signIn(password) {
+  state.signingIn = true;
+  state.signInError = null;
+  render();
+  try {
+    await api('/api/login', { method: 'POST', body: { password } });
+    state.needSignIn = false;
+    state.signingIn = false;
+    if (location.hash === '#signin') location.hash = '#choose';
+    await load();
+  } catch (err) {
+    state.signingIn = false;
+    state.signInError = err.message;
+    render();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Rendering and routing
 // ---------------------------------------------------------------------------
@@ -315,6 +347,13 @@ function render() {
     if (a.dataset.tab === state.view) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   });
+
+  document.querySelector('.tabs').hidden = !!state.needSignIn;
+  if (state.needSignIn) {
+    app.innerHTML = viewSignIn();
+    document.getElementById('pw')?.focus({ preventScroll: true });
+    return;
+  }
 
   if (state.loadError) {
     app.innerHTML = `${masthead('The Reading Room', 'Something is wrong')}<div class="note error" role="alert">${esc(state.loadError)}</div>
@@ -605,6 +644,13 @@ app.addEventListener('click', async (e) => {
   } catch (err) {
     toast(err.message);
     load();
+  }
+});
+
+app.addEventListener('submit', (e) => {
+  if (e.target.dataset.form === 'signin') {
+    e.preventDefault();
+    signIn(new FormData(e.target).get('password'));
   }
 });
 
