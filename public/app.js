@@ -206,10 +206,9 @@ function viewChoose() {
   return `${masthead('What to read next')}
     ${body}
     <div class="actions">
-      <button type="button" class="btn" data-action="skip">Not now</button>
       <button type="button" class="btn primary" data-action="choose">Read next</button>
     </div>
-    <p class="footnote">${upNext ? `Up next: <em>${esc(upNext.title)}</em>  ·  ` : ''}${books.length} on your pile${state.open ? '' : '  ·  tap the cover to open it'}</p>
+    <p class="footnote">${upNext ? `Up next: <em>${esc(upNext.title)}</em>  ·  ` : ''}${books.length} on your pile${state.open ? '' : '<br>Swipe left to pass  ·  tap the cover to open it'}</p>
     <div class="fleuron" aria-hidden="true">❦</div>`;
 }
 
@@ -244,6 +243,8 @@ function jacket(b) {
       <button type="button" class="link-btn" data-action="close">Back to cover</button>
     </div>
     <div class="jacket-tools">
+      <button type="button" class="link-btn" data-action="skip">Pass for now</button>
+      <span aria-hidden="true">·</span>
       <button type="button" class="link-btn" data-action="archive" data-id="${b.id}">Put away</button>
       <span aria-hidden="true">·</span>
       <button type="button" class="link-btn" data-action="remove" data-id="${b.id}">Delete</button>
@@ -414,16 +415,38 @@ function route() {
   if (view === 'add') document.getElementById('q')?.focus({ preventScroll: true });
 }
 
+let coverRetries = 0;
 async function load() {
   try {
     const { books } = await api('/api/books');
     state.books = books;
     state.loaded = true;
     state.loadError = null;
+    // The server looks for missing covers after answering; check back for them shortly.
+    if (books.some((b) => !b.coverUrl) && coverRetries < 2) {
+      coverRetries += 1;
+      setTimeout(refreshQuietly, 8000);
+    }
   } catch (err) {
     state.loadError = err.message;
   }
   render();
+}
+
+// Reload the list without disturbing whatever is on screen unless covers actually changed.
+async function refreshQuietly() {
+  try {
+    const { books } = await api('/api/books');
+    const changed = books.some((b) => b.coverUrl && !state.books.find((x) => x.id === b.id)?.coverUrl);
+    if (!changed) return;
+    for (const b of books) {
+      const mine = state.books.find((x) => x.id === b.id);
+      if (mine && !mine.coverUrl && b.coverUrl) mine.coverUrl = b.coverUrl;
+    }
+    if (state.view !== 'add') render();
+  } catch {
+    // Not worth bothering anyone about.
+  }
 }
 
 // ---------------------------------------------------------------------------

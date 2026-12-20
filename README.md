@@ -5,7 +5,7 @@ A small personal app for saving books you see on Instagram and choosing what to 
 - **Share a screenshot** of an Instagram post to the app from your Android share sheet. Gemini reads the covers and captions and finds every book in it. Each book lands in **Shared** for you to keep or reject.
 - **Share a post's link** and the app opens **Add** with the link saved, so you can type the title.
 - **Search** by title or author to add a book by hand.
-- **Choose** shows your pile one cover at a time. Swipe right (or tap **Read next**) to pick it, or left (**Not now**) to send it to the back. Tap the cover to open the jacket: blurb, opening line and a preview link when there is one.
+- **Choose** shows your pile one cover at a time. Swipe right (or tap **Read next**) to pick it, or swipe left to pass and send it to the back. Tap the cover to open the jacket: blurb, opening line and a preview link when there is one.
 - **Shelf** lists what's up next, what's on the pile, what you've read and what you've put away. **Put away** takes a book off the pile but keeps it (with Undo); **Delete** removes it for good. Both are also at the bottom of the opened jacket.
 
 It's one Cloudflare Worker. `public/` is the app (plain HTML, CSS and JavaScript, no build step). `src/index.js` is the small server: it stores books in a Cloudflare D1 database, looks books up in Open Library and Google Books, and sends screenshots to Gemini. Book data comes from Open Library (search, covers, first lines) and Google Books (blurbs, previews); neither needs a key.
@@ -35,6 +35,15 @@ The app creates its table itself the first time it runs.
 3. Type **Secret**, name `GEMINI_API_KEY`, value your key. Save.
 
 To use a different Gemini model, change `GEMINI_MODEL` in `wrangler.jsonc`.
+
+**Recommended: a Google Books key, for covers and blurbs.** Without a key, Google Books shares one quota between every app on the internet that calls it without a key, and it's usually used up, so many books come back without a cover or blurb. A free key of your own fixes that:
+
+1. In [console.cloud.google.com](https://console.cloud.google.com), pick the same project as your Gemini key.
+2. **APIs & Services → Library**, search for **Books API**, and select **Enable**.
+3. **APIs & Services → Credentials → Create credentials → API key**. Under the key's restrictions you can limit it to the Books API.
+4. Add it in Cloudflare as a **Secret** named `GOOGLE_BOOKS_KEY`.
+
+Books already saved without a cover are looked up again automatically in the background, a few each time the app opens.
 
 ### 4. Set your password (important)
 

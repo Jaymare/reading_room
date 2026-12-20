@@ -34,10 +34,22 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS books_status ON books (status)`,
 ];
 
+// Columns added after the first version. Adding one that already exists fails harmlessly.
+const ADDED_COLUMNS = [`ALTER TABLE books ADD COLUMN cover_checked_at TEXT`];
+
 let schemaReady = null;
 function ensureSchema(env) {
   if (!schemaReady) {
-    schemaReady = env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql))).catch((err) => {
+    schemaReady = (async () => {
+      await env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql)));
+      for (const sql of ADDED_COLUMNS) {
+        try {
+          await env.DB.prepare(sql).run();
+        } catch (err) {
+          if (!/duplicate column/i.test(String(err.message))) throw err;
+        }
+      }
+    })().catch((err) => {
       schemaReady = null;
       throw err;
     });
@@ -122,7 +134,7 @@ async function getJson(url, headers = {}) {
   return res.json();
 }
 
-const OL_FIELDS = 'key,title,author_name,first_publish_year,cover_i,number_of_pages_median,first_sentence';
+const OL_FIELDS = 'key,title,author_name,first_publish_year,cover_i,cover_edition_key,number_of_pages_median,first_sentence';
 
 function fromOpenLibrary(doc) {
   return {
@@ -130,7 +142,11 @@ function fromOpenLibrary(doc) {
     author: doc.author_name?.[0] ?? null,
     year: doc.first_publish_year ?? null,
     pages: doc.number_of_pages_median ?? null,
-    coverUrl: doc.cover_i ? `https://covers.openlibrary.org/b/id/${doc.cover_i}-L.jpg` : null,
+    coverUrl: doc.cover_i
+      ? `https://covers.openlibrary.org/b/id/${doc.cover_i}-L.jpg`
+      : doc.cover_edition_key
+        ? `https://covers.openlibrary.org/b/olid/${doc.cover_edition_key}-L.jpg`
+        : null,
     olKey: doc.key ?? null,
     firstSentence: doc.first_sentence?.[0] ?? null,
   };
@@ -150,18 +166,86 @@ async function searchBooks(q, limit = 8) {
   return g.map((v) => ({ ...v, description: undefined }));
 }
 
+function sameTitle(a, b) {
+  const norm = (t) => String(t ?? '').toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim();
+  const x = norm(a);
+  const y = norm(b);
+  return Boolean(x && y) && (x === y || x.startsWith(y) || y.startsWith(x));
+}
+
+// Open Library often lists one work several times; if the best match has no cover,
+// borrow one from another listing of the same title.
+function pickWithCover(docs) {
+  const books = docs.filter((d) => d.title).map(fromOpenLibrary);
+  const best = books[0];
+  if (best && !best.coverUrl) {
+    const other = books.find((b) => b.coverUrl && sameTitle(b.title, best.title));
+    if (other) best.coverUrl = other.coverUrl;
+  }
+  return best ?? null;
+}
+
 // Find the best catalogue match for a title (and author, if known) read from a screenshot.
 async function matchBook(title, author) {
-  let url = `https://openlibrary.org/search.json?title=${encodeURIComponent(title)}&fields=${OL_FIELDS}&limit=1`;
+  let url = `https://openlibrary.org/search.json?title=${encodeURIComponent(title)}&fields=${OL_FIELDS}&limit=5`;
   if (author) url += `&author=${encodeURIComponent(author)}`;
   try {
     const data = await getJson(url);
-    if (data.docs?.[0]) return fromOpenLibrary(data.docs[0]);
+    const best = pickWithCover(data.docs ?? []);
+    if (best) return best;
   } catch (err) {
     console.warn('Open Library match failed', err.message);
   }
   const found = await searchBooks(author ? `${title} ${author}` : title, 1).catch(() => []);
   return found[0] ?? { title, author: author ?? null };
+}
+
+// A second, more thorough look for a cover, for books that were saved without one.
+// `complete` is false when a source couldn't be reached, so the search is tried again sooner.
+async function findCover(env, book) {
+  let complete = true;
+  try {
+    let url = `https://openlibrary.org/search.json?title=${encodeURIComponent(book.title)}&fields=${OL_FIELDS}&limit=10`;
+    if (book.author) url += `&author=${encodeURIComponent(book.author)}`;
+    const data = await getJson(url);
+    const hit = (data.docs ?? []).map(fromOpenLibrary).find((b) => b.coverUrl && sameTitle(b.title, book.title));
+    if (hit) return { url: hit.coverUrl, complete };
+  } catch (err) {
+    complete = false;
+    console.warn('Open Library cover search failed', err.message);
+  }
+  try {
+    const g = (await googleBooks(book.title, book.author, 3, env)).find((b) => b.coverUrl && sameTitle(b.title, book.title));
+    if (g) return { url: g.coverUrl, complete };
+  } catch (err) {
+    complete = false;
+    console.warn('Google Books cover search failed', err.message);
+  }
+  if (book.isbn) {
+    const url = `https://covers.openlibrary.org/b/isbn/${encodeURIComponent(book.isbn)}-L.jpg?default=false`;
+    const res = await fetch(url, { method: 'HEAD', headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(8000) }).catch(() => null);
+    if (res?.ok) return { url, complete };
+  }
+  return { url: null, complete };
+}
+
+// Look again for covers of up to a few books that have none: once a day, or after about an
+// hour if a source couldn't be reached (Google Books without a key is often over its limit).
+async function backfillCovers(env, limit = 3) {
+  const { results } = await env.DB.prepare(
+    `SELECT id, title, author, isbn FROM books
+     WHERE cover_url IS NULL AND (cover_checked_at IS NULL OR cover_checked_at < ?)
+     ORDER BY added_at DESC LIMIT ?`
+  )
+    .bind(new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(), limit)
+    .all();
+  for (const book of results) {
+    const { url, complete } = await findCover(env, book);
+    const checkedAt = new Date(Date.now() - (complete ? 0 : 23 * 60 * 60 * 1000)).toISOString();
+    await env.DB.prepare('UPDATE books SET cover_url = COALESCE(?, cover_url), cover_checked_at = ? WHERE id = ?')
+      .bind(url, checkedAt, book.id)
+      .run();
+  }
 }
 
 function stripHtml(text) {
@@ -219,6 +303,7 @@ async function enrich(env, book) {
     googleBooks(book.title, book.author, 1, env).then((r) => r[0]),
     book.description ? Promise.resolve(null) : openLibraryDescription(book.olKey),
   ]);
+  if (google.status === 'rejected') console.warn('Google Books lookup failed', google.reason?.message);
   const g = google.status === 'fulfilled' ? google.value : null;
   const ol = olDescription.status === 'fulfilled' ? olDescription.value : null;
   return {
@@ -447,7 +532,7 @@ async function handleShare(request, env) {
   return Response.redirect(new URL(`/#add?${params}`, request.url), 303);
 }
 
-async function handleApi(request, env, url) {
+async function handleApi(request, env, url, ctx) {
   const { pathname } = url;
   const method = request.method;
 
@@ -457,6 +542,10 @@ async function handleApi(request, env, url) {
       ? env.DB.prepare('SELECT * FROM books WHERE status = ? ORDER BY added_at DESC, id DESC').bind(status)
       : env.DB.prepare('SELECT * FROM books ORDER BY added_at DESC, id DESC');
     const { results } = await stmt.all();
+    // Quietly look for any missing covers after answering; they show up on the next load.
+    if (ctx && results.some((r) => !r.cover_url)) {
+      ctx.waitUntil(backfillCovers(env).catch((err) => console.warn('Cover backfill failed', err.message)));
+    }
     return json({ books: results.map(toBook) });
   }
 
@@ -523,7 +612,7 @@ async function handleApi(request, env, url) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const isApi = url.pathname.startsWith('/api/');
     const isShare = url.pathname === '/share-target' && request.method === 'POST';
@@ -554,7 +643,7 @@ export default {
     try {
       await ensureSchema(env);
       if (isShare) return await handleShare(request, env);
-      return await handleApi(request, env, url);
+      return await handleApi(request, env, url, ctx);
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
       if (status === 500) console.error(err);
