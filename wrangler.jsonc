@@ -19,6 +19,8 @@
       "database_id": "9aee6a6d-3a16-4c85-9738-b0438d16d9b4"
     }
   ],
+  // Keep variables added in the Cloudflare dashboard when deploying (secrets are always kept).
+  "keep_vars": true,
   "vars": {
     // The Gemini model that reads screenshots. Change it here if Google retires this one.
     "GEMINI_MODEL": "gemini-3.6-flash"
